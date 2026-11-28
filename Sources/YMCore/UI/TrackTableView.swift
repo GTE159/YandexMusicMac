@@ -148,9 +148,13 @@ public struct TrackTableView: View {
                         .equatable()
                         .onAppear {
                             onTrackAppear?(track)
+                            TrackAIMetadataStore.shared.prefetch(trackId: track.id)
                             if index >= tracks.count - 6 {
                                 onLoadMore?()
                             }
+                        }
+                        .onDisappear {
+                            TrackAIMetadataStore.shared.cancelPrefetch(trackId: track.id)
                         }
                     }
                 }
@@ -224,7 +228,7 @@ public struct TrackTableView: View {
     private func headerView(isCompactWidth: Bool, isMiniWidth: Bool) -> some View {
         HStack(spacing: isMiniWidth ? 8 : 12) {
             Text("#")
-                .frame(width: isMiniWidth ? 28 : 36, alignment: .center)
+                .frame(width: isMiniWidth ? 30 : 38, alignment: .center)
 
             Color.clear
                 .frame(width: 40, height: 1)
@@ -401,10 +405,11 @@ private struct ModernTrackRow: View {
 
             // Title & Artists
             VStack(alignment: .leading, spacing: 2) {
-                Text(track.displayTitle)
-                    .font(.system(size: 13, weight: isCurrentTrack ? .bold : .medium))
-                    .foregroundStyle(isCurrentTrack ? YMTheme.accent : YMTheme.fg)
-                    .lineLimit(1)
+                YMTrackTitleWithOfflineBadge(
+                    title: track.displayTitle,
+                    trackId: track.id,
+                    isCurrentTrack: isCurrentTrack
+                )
 
                 if !track.artists.isEmpty {
                     let artistsToDisplay = Array(track.artists.prefix(4))
@@ -456,11 +461,8 @@ private struct ModernTrackRow: View {
                 }
             }
 
-            // Offline Badge + Like Heart Button (both isolated subviews)
-            HStack(spacing: 4) {
-                YMTrackOfflineBadge(trackId: track.id)
-                YMLikeHeartButton(track: track, buttonWidth: isMiniWidth ? 28 : 32)
-            }
+            // Like Heart Button (isolated subview with fixed column width matching header)
+            YMLikeHeartButton(track: track, buttonWidth: isMiniWidth ? 28 : 32)
 
             // Duration
             Text(track.formattedDuration)
@@ -545,6 +547,7 @@ private struct ModernTrackRow: View {
                 }
                 OfflineDownloadContextMenuItem(track: track)
                 LikeContextMenuItem(track: track)
+                TrackAICreditsContextMenuItem(trackId: track.id)
             }
         }
     }

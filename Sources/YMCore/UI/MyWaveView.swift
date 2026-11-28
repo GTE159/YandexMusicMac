@@ -2060,10 +2060,14 @@ private struct ActiveGlassStageCard: View {
     @ViewBuilder
     private var activeTrackMeta: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(track.displayTitle)
-                .font(.system(size: windowState.isCompactWidth ? 15 : 17, weight: .bold))
-                .foregroundStyle(YMTheme.fg)
-                .lineLimit(1)
+            HStack(spacing: 6) {
+                Text(track.displayTitle)
+                    .font(.system(size: windowState.isCompactWidth ? 15 : 17, weight: .bold))
+                    .foregroundStyle(YMTheme.fg)
+                    .lineLimit(1)
+
+                YMTrackAIBadge(trackId: track.id)
+            }
 
             if !track.artists.isEmpty {
                 let artistsToDisplay = Array(track.artists.prefix(4))

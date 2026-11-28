@@ -6,7 +6,7 @@ import YMCore
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTouchBarProvider {
     weak var mainWindow: NSWindow?
 
-    var touchBar: NSTouchBar? {
+    @objc dynamic var touchBar: NSTouchBar? {
         YMTouchBarController.shared.touchBar
     }
 
@@ -48,11 +48,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func applicationDidBecomeActive(_ notification: Notification) {
         configureMainWindowIfNeeded()
+        YMTouchBarController.shared.attachToWindow(mainWindow ?? NSApp.keyWindow)
         localizeSystemMenusToRussian()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         AudioPlayerEngine.shared.cleanup()
+        Task { await FlowSyncCoordinator.shared.stop() }
     }
 
     private var isClosingFromFullScreen = false
@@ -269,7 +271,7 @@ private struct PlaybackCommands: Commands {
 
             Button("Мне нравится / Удалить из избранного") {
                 if let track = audioEngine.currentTrack {
-                    Task { await LikesService.shared.toggleLike(track: track) }
+                    Task { await FlowSyncCoordinator.shared.toggleLikeWithSync(track: track) }
                 }
             }
             .keyboardShortcut("l", modifiers: [.command])

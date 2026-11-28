@@ -400,9 +400,11 @@ private struct ChartTrackRow: View {
         .contentShape(Rectangle())
         .onAppear {
             hoverManager.rowDidAppear(trackId: rowHoverId)
+            TrackAIMetadataStore.shared.prefetch(trackId: track.id)
         }
         .onDisappear {
             hoverManager.rowDidDisappear(trackId: rowHoverId)
+            TrackAIMetadataStore.shared.cancelPrefetch(trackId: track.id)
         }
         .onTapGesture {
             onTapRow()
@@ -451,10 +453,11 @@ private struct ChartTrackRow: View {
     @ViewBuilder
     private var titleAndArtistsView: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(track.displayTitle)
-                .font(.system(size: 13, weight: isCurrentTrack ? .bold : .medium))
-                .foregroundStyle(isCurrentTrack ? YMTheme.accent : YMTheme.fg)
-                .lineLimit(1)
+            YMTrackTitleWithOfflineBadge(
+                title: track.displayTitle,
+                trackId: track.id,
+                isCurrentTrack: isCurrentTrack
+            )
 
             if !track.artists.isEmpty {
                 let artistsToDisplay = Array(track.artists.prefix(4))
@@ -507,10 +510,7 @@ private struct ChartTrackRow: View {
 
     @ViewBuilder
     private var likeButtonView: some View {
-        HStack(spacing: 4) {
-            YMTrackOfflineBadge(trackId: track.id)
-            YMLikeHeartButton(track: track, buttonWidth: isMiniWidth ? 28 : 32)
-        }
+        YMLikeHeartButton(track: track, buttonWidth: isMiniWidth ? 28 : 32)
     }
 
     @ViewBuilder
@@ -553,6 +553,7 @@ private struct ChartTrackRow: View {
         AddToPlaylistContextMenu(track: track)
         OfflineDownloadContextMenuItem(track: track)
         LikeContextMenuItem(track: track)
+        TrackAICreditsContextMenuItem(trackId: track.id)
     }
 
     @ViewBuilder

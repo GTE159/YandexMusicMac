@@ -13,6 +13,7 @@ public struct PlayerBarView: View {
     @UIState private var isMuted = false
     @UIState private var previousVolume: Float = 1.0
     @UIState private var eqSettings = EqualizerSettings.shared
+    @UIState private var flowSync = FlowSyncCoordinator.shared
 
     public init() {}
 
@@ -26,19 +27,20 @@ public struct PlayerBarView: View {
         HStack(spacing: 0) {
             // Left: Track cover, Title, Artist, Like
             leftTrackSection
-                .frame(minWidth: windowState.isMiniWidth ? 90 : (windowState.isCompactWidth ? 130 : 160), maxWidth: 250, alignment: .leading)
+                .frame(minWidth: windowState.isMiniWidth ? 90 : (windowState.isCompactWidth ? 110 : 140), maxWidth: 250, alignment: .leading)
 
             Spacer(minLength: 4)
 
             // Center: Symmetrical Playback Controls & Progress Scrubber
             centerControlsSection
-                .frame(minWidth: windowState.isMiniWidth ? 140 : (windowState.isCompactWidth ? 200 : 280), maxWidth: 440)
+                .frame(minWidth: windowState.isMiniWidth ? 140 : 214, maxWidth: 440)
 
             Spacer(minLength: 4)
 
             // Right: Lyrics, Fixed-width Quality Badge & Volume Control
+            // Use intrinsic horizontal width so controls never overflow left into centerControlsSection.
             rightControlsSection
-                .frame(minWidth: windowState.isMiniWidth ? 84 : (windowState.isCompactWidth ? 110 : 160), maxWidth: 250, alignment: .trailing)
+                .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, windowState.isCompactWidth ? 12 : 20)
         .padding(.vertical, 8)
@@ -122,10 +124,14 @@ public struct PlayerBarView: View {
                 .help("Перейти к альбому")
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(track.displayTitle)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(YMTheme.fg)
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(track.displayTitle)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(YMTheme.fg)
+                            .lineLimit(1)
+
+                        YMTrackAIBadge(trackId: track.id)
+                    }
 
                     if windowState.isMiniWidth {
                         Text(track.artistsString)
@@ -159,6 +165,12 @@ public struct PlayerBarView: View {
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 .layoutPriority(1)
+                .onAppear {
+                    TrackAIMetadataStore.shared.ensureLoaded(trackId: track.id, priority: .high)
+                }
+                .onChange(of: track.id) { _, newId in
+                    TrackAIMetadataStore.shared.ensureLoaded(trackId: newId, priority: .high)
+                }
 
                 // Heart / Like button
                 PlayerBarLikeButton(track: track)
@@ -338,6 +350,60 @@ public struct PlayerBarView: View {
     @ViewBuilder
     private var rightControlsSection: some View {
         HStack(spacing: windowState.isMiniWidth ? 6 : 10) {
+            if let peer = flowSync.connectedPeer {
+                PlayerHoverIconButton(
+                    systemName: flowSync.isRemoteControlled ? "laptopcomputer.and.arrow.down" : "iphone.and.arrow.forward",
+                    fontSize: windowState.isMiniWidth ? 11 : 12,
+                    foregroundColor: flowSync.isRemoteControlled ? YMTheme.accent : YMTheme.fg80,
+                    isActive: flowSync.isRemoteControlled,
+                    isDisabled: flowSync.handoffState.isInProgress,
+                    buttonSize: windowState.isMiniWidth ? 24 : 28,
+                    helpText: flowSync.isRemoteControlled
+                        ? "Играет на \(peer.peerName) — вернуть воспроизведение на Mac"
+                        : "Передать воспроизведение на \(peer.peerName)"
+                ) {
+                    Task {
+                        if flowSync.isRemoteControlled {
+                            await flowSync.initiateHandoffToLocal()
+                        } else {
+                            await flowSync.initiateHandoffToPeer()
+                        }
+                    }
+                }
+
+                if !flowSync.sharedAudioPool.isEmpty {
+                    Menu {
+                        Section("Общий пул аудиоустройств") {
+                            ForEach(flowSync.sharedAudioPool) { device in
+                                Button {
+                                    Task { await flowSync.selectSharedAudioDevice(device) }
+                                } label: {
+                                    let statusSuffix = device.isConnectedOnMac
+                                        ? " · на Mac"
+                                        : (device.isConnectedOnAndroid ? " · на \(peer.peerName)" : "")
+                                    let labelText = "\(device.name)\(statusSuffix)"
+                                    if device.isSelected {
+                                        Label(labelText, systemImage: "checkmark")
+                                    } else {
+                                        Text(labelText)
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "airpodspro")
+                            .font(.system(size: windowState.isMiniWidth ? 11 : 12))
+                            .foregroundStyle(flowSync.preferredHeadphoneMac != nil ? YMTheme.accent : YMTheme.fg80)
+                            .frame(width: windowState.isMiniWidth ? 24 : 28, height: windowState.isMiniWidth ? 24 : 28)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Общий пул аудиоустройств (Mac + \(peer.peerName))")
+                }
+            }
+
             // Lyrics Button (available whenever track is loaded/playing)
             if let track = audioEngine.currentTrack {
                 PlayerHoverIconButton(
@@ -787,7 +853,7 @@ private struct PlayerBarLikeButton: View {
             helpText: isLiked ? "Удалить из Мне нравится" : "Мне нравится"
         ) {
             Task {
-                await likesService.toggleLike(track: track)
+                await FlowSyncCoordinator.shared.toggleLikeWithSync(track: track)
             }
         }
     }

@@ -2362,6 +2362,7 @@ func testYMTouchBarControllerConfiguration() {
     #expect(!bar.defaultItemIdentifiers.contains(NSTouchBarItem.Identifier("com.yandexmusic.mac.tb.volumePopover")))
     #expect(bar.defaultItemIdentifiers.contains(NSTouchBarItem.Identifier("com.yandexmusic.mac.tb.lyrics")))
     #expect(bar.defaultItemIdentifiers.contains(NSTouchBarItem.Identifier("com.yandexmusic.mac.tb.shuffle")))
+    #expect(bar.defaultItemIdentifiers.contains(.otherItemsProxy))
     #expect(NSApplication.shared.touchBar === bar)
 
     let dummyWindow = NSWindow(
@@ -2370,8 +2371,55 @@ func testYMTouchBarControllerConfiguration() {
         backing: .buffered,
         defer: false
     )
+    let wc = NSWindowController(window: dummyWindow)
+    let contentTextView = NSTextView(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+    dummyWindow.contentView?.addSubview(contentTextView)
     controller.attachToWindow(dummyWindow)
     #expect(dummyWindow.touchBar === bar)
+    #expect(wc.touchBar === bar)
+    #expect(dummyWindow.contentView?.touchBar === bar)
+    #expect(contentTextView.touchBar === bar)
+    #expect(contentTextView.allowsCharacterPickerTouchBarItem == false)
+
+    // Field editor NSTextView inside NSTextField must also keep custom player Touch Bar
+    // and resist external overwrites without showing the emoji character picker.
+    let searchField = NSTextField(frame: NSRect(x: 10, y: 40, width: 200, height: 24))
+    dummyWindow.contentView?.addSubview(searchField)
+    dummyWindow.makeFirstResponder(searchField)
+    controller.attachToWindow(dummyWindow)
+    #expect(searchField.touchBar === bar)
+    if let fieldEditor = dummyWindow.firstResponder as? NSTextView {
+        let originalDefaultIDs = bar.defaultItemIdentifiers
+        let originalAllowedIDs = bar.customizationAllowedItemIdentifiers
+        #expect(fieldEditor.touchBar === bar)
+        fieldEditor.touchBar = NSTouchBar()
+        #expect(fieldEditor.touchBar === bar)
+
+        // Simulate AppKit's NSTextView.updateTouchBarItemIdentifiers attempting to overwrite identifiers in-place
+        bar.customizationIdentifier = nil
+        bar.defaultItemIdentifiers = [
+            NSTouchBarItem.Identifier("NSTouchBarItemIdentifierCharacterPicker"),
+            NSTouchBarItem.Identifier("NSTouchBarItemIdentifierCandidateList")
+        ]
+        bar.customizationAllowedItemIdentifiers = []
+        bar.delegate = nil
+
+        #expect(bar.customizationIdentifier == NSTouchBar.CustomizationIdentifier("com.yandexmusic.mac.touchbar.main"))
+        #expect(bar.defaultItemIdentifiers == originalDefaultIDs)
+        #expect(bar.customizationAllowedItemIdentifiers == originalAllowedIDs)
+        #expect(bar.delegate === controller)
+    }
+
+    let auxiliaryPanel = NSPanel(
+        contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
+        styleMask: [.titled],
+        backing: .buffered,
+        defer: false
+    )
+    controller.attachToWindow(auxiliaryPanel)
+    #expect(auxiliaryPanel.touchBar == nil)
+
+    _ = YMTrackTitleWithOfflineBadge(title: "Sample", trackId: "12345", isCurrentTrack: false)
 
     let customIDs = bar.customizationAllowedItemIdentifiers.filter {
         $0 != .fixedSpaceSmall && $0 != .fixedSpaceLarge && $0 != .flexibleSpace

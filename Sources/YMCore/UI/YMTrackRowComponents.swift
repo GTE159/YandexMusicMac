@@ -114,6 +114,128 @@ public struct YMHoverLinkText: View {
 
 // MARK: - Isolated Offline Track Badge
 
+/// Track title paired inline with isolated offline and AI-generation status badges
+/// so right-aligned columns (`Album`, `Like`, `Duration`) remain horizontally aligned across all rows.
+public struct YMTrackTitleWithOfflineBadge: View {
+    public let title: String
+    public let trackId: String
+    public let isCurrentTrack: Bool
+
+    public init(title: String, trackId: String, isCurrentTrack: Bool) {
+        self.title = title
+        self.trackId = trackId
+        self.isCurrentTrack = isCurrentTrack
+    }
+
+    public var body: some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.system(size: 13, weight: isCurrentTrack ? .bold : .medium))
+                .foregroundStyle(isCurrentTrack ? YMTheme.accent : YMTheme.fg)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            YMTrackOfflineBadge(trackId: trackId)
+                .fixedSize()
+
+            YMTrackAIBadge(trackId: trackId)
+        }
+    }
+}
+
+// MARK: - Isolated AI Generation Badge & Context Info
+
+/// Fine-grained badge displaying Yandex Music AI-generation disclosure ("Использование ИИ").
+/// Observes only its own `TrackAIStatusState` leaf so table scrolling stays zero-jank.
+public struct YMTrackAIBadge: View {
+    public let trackId: String
+    public let compact: Bool
+    @UIState private var aiStore = TrackAIMetadataStore.shared
+
+    public init(trackId: String, compact: Bool = true) {
+        self.trackId = trackId
+        self.compact = compact
+    }
+
+    public var body: some View {
+        if aiStore.isShowingAIBadges {
+            let status = aiStore.state(for: trackId).status
+            if status.isAIGenerated {
+                badgePill(for: status)
+                    .fixedSize()
+                    .help(status.tooltipText ?? "Использование ИИ")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func badgePill(for status: YMAIGenerationStatus) -> some View {
+        let palette = badgePalette(for: status)
+        HStack(spacing: 3) {
+            Image(systemName: "cpu")
+                .font(.system(size: compact ? 8.5 : 9.5, weight: .semibold))
+            Text(status.badgeText(compact: compact))
+                .font(.system(size: compact ? 9 : 10, weight: .bold))
+        }
+        .foregroundStyle(palette.foreground)
+        .padding(.horizontal, compact ? 5 : 7)
+        .padding(.vertical, compact ? 1.5 : 2.5)
+        .background(
+            Capsule(style: .continuous)
+                .fill(palette.background)
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(palette.border, lineWidth: 0.75)
+        )
+    }
+
+    private func badgePalette(
+        for status: YMAIGenerationStatus
+    ) -> (foreground: Color, background: Color, border: Color) {
+        let isLight = YMTheme.isLight
+        switch status {
+        case .full:
+            let fg = isLight
+                ? Color(red: 0.45, green: 0.22, blue: 0.80)
+                : Color(red: 0.80, green: 0.67, blue: 1.00)
+            return (fg, fg.opacity(isLight ? 0.14 : 0.18), fg.opacity(0.42))
+        case .partial, .labeled:
+            let fg = isLight
+                ? Color(red: 0.36, green: 0.30, blue: 0.78)
+                : Color(red: 0.70, green: 0.68, blue: 1.00)
+            return (fg, fg.opacity(isLight ? 0.12 : 0.16), fg.opacity(0.36))
+        case .possible:
+            let fg = isLight
+                ? Color(red: 0.62, green: 0.36, blue: 0.08)
+                : Color(red: 0.96, green: 0.76, blue: 0.44)
+            return (fg, fg.opacity(isLight ? 0.13 : 0.16), fg.opacity(0.36))
+        case .unknown, .unlabeled:
+            return (.clear, .clear, .clear)
+        }
+    }
+}
+
+/// Optional context-menu line revealing full Yandex AI-usage details when present.
+public struct TrackAICreditsContextMenuItem: View {
+    public let trackId: String
+    @UIState private var aiStore = TrackAIMetadataStore.shared
+
+    public init(trackId: String) {
+        self.trackId = trackId
+    }
+
+    public var body: some View {
+        if aiStore.isShowingAIBadges {
+            let status = aiStore.state(for: trackId).status
+            if status.isAIGenerated, let detail = status.detailText {
+                Divider()
+                Label(detail, systemImage: "cpu")
+            }
+        }
+    }
+}
+
 /// Isolated offline status badge subscribing only to the per-track `TrackOfflineState` for `trackId`.
 /// Produces zero parent row invalidations during downloads.
 public struct YMTrackOfflineBadge: View {

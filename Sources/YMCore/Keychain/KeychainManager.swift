@@ -103,6 +103,50 @@ public final class KeychainManager: @unchecked Sendable {
         try persistLocked()
     }
 
+    // MARK: - Dynamic Account Keys (for FlowSync Peer Store & Device Identity)
+
+    public func setRawString(_ value: String, forAccount account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+
+        ensureLoadedLocked()
+        inMemoryCache[account] = value
+        try persistLocked()
+    }
+
+    public func getRawString(forAccount account: String) throws -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        ensureLoadedLocked()
+        return inMemoryCache[account]
+    }
+
+    public func deleteAccount(_ account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+
+        ensureLoadedLocked()
+        inMemoryCache.removeValue(forKey: account)
+        try persistLocked()
+    }
+
+    public func setCodable<T: Encodable>(_ value: T, forAccount account: String) throws {
+        let data = try JSONEncoder().encode(value)
+        guard let stringValue = String(data: data, encoding: .utf8) else {
+            throw KeychainError.storageFailure("Failed to encode UTF-8 JSON payload")
+        }
+        try setRawString(stringValue, forAccount: account)
+    }
+
+    public func getCodable<T: Decodable>(_ type: T.Type, forAccount account: String) throws -> T? {
+        guard let stringValue = try getRawString(forAccount: account),
+              let data = stringValue.data(using: .utf8) else {
+            return nil
+        }
+        return try JSONDecoder().decode(type, from: data)
+    }
+
     // MARK: - Specialized Convenience API
 
     public func saveToken(_ token: String) throws {

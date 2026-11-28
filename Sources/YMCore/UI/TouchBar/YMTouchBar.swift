@@ -19,6 +19,80 @@ private extension NSTouchBarItem.Identifier {
     static let lyricsButton = NSTouchBarItem.Identifier("com.yandexmusic.mac.tb.lyrics")
 }
 
+// MARK: - Protected Touch Bar Container
+
+/// Subclasses `NSTouchBar` to ignore destructive in-place mutations from AppKit's `NSTextView`
+/// (`_configureTouchBar:withIdentifiers:` / `updateTouchBarItemIdentifiers`) when a text field
+/// shares the controller's `NSTouchBar` instance.
+@MainActor
+private final class YMProtectedTouchBar: NSTouchBar {
+    var allowConfigurationMutations = true
+
+    override var delegate: NSTouchBarDelegate? {
+        get { super.delegate }
+        set {
+            guard allowConfigurationMutations else { return }
+            super.delegate = newValue
+        }
+    }
+
+    override var customizationIdentifier: NSTouchBar.CustomizationIdentifier? {
+        get { super.customizationIdentifier }
+        set {
+            guard allowConfigurationMutations else { return }
+            super.customizationIdentifier = newValue
+        }
+    }
+
+    override var defaultItemIdentifiers: [NSTouchBarItem.Identifier] {
+        get { super.defaultItemIdentifiers }
+        set {
+            guard allowConfigurationMutations else { return }
+            super.defaultItemIdentifiers = newValue
+        }
+    }
+
+    override var customizationAllowedItemIdentifiers: [NSTouchBarItem.Identifier] {
+        get { super.customizationAllowedItemIdentifiers }
+        set {
+            guard allowConfigurationMutations else { return }
+            super.customizationAllowedItemIdentifiers = newValue
+        }
+    }
+
+    override var customizationRequiredItemIdentifiers: [NSTouchBarItem.Identifier] {
+        get { super.customizationRequiredItemIdentifiers }
+        set {
+            guard allowConfigurationMutations else { return }
+            super.customizationRequiredItemIdentifiers = newValue
+        }
+    }
+
+    override var templateItems: Set<NSTouchBarItem> {
+        get { super.templateItems }
+        set {
+            guard allowConfigurationMutations else { return }
+            super.templateItems = newValue
+        }
+    }
+
+    override var principalItemIdentifier: NSTouchBarItem.Identifier? {
+        get { super.principalItemIdentifier }
+        set {
+            guard allowConfigurationMutations else { return }
+            super.principalItemIdentifier = newValue
+        }
+    }
+
+    override var escapeKeyReplacementItemIdentifier: NSTouchBarItem.Identifier? {
+        get { super.escapeKeyReplacementItemIdentifier }
+        set {
+            guard allowConfigurationMutations else { return }
+            super.escapeKeyReplacementItemIdentifier = newValue
+        }
+    }
+}
+
 // MARK: - Native AppKit Touch Bar Controller
 
 /// Native AppKit Touch Bar controller attached directly to `NSApplication`, `AppDelegate`, `NSWindow`,
@@ -42,10 +116,19 @@ public final class YMTouchBarController: NSObject, NSTouchBarDelegate {
 
     private var isInstalled = false
     private var notificationObservers: [any NSObjectProtocol] = []
+    private var visibilityObservation: NSKeyValueObservation?
+    private var firstResponderObservations: [ObjectIdentifier: NSKeyValueObservation] = [:]
+    private weak var observedTouchBarResponder: NSResponder?
+    private var firstResponderTouchBarObservation: NSKeyValueObservation?
+    private var isUpdatingResponderTouchBar = false
+    private var hasScheduledDeferredAttach = false
     private var hasPendingRefresh = false
     private var artworkTask: Task<Void, Never>?
     private var loadedArtworkUri: String?
     private var lastLoadedArtworkImage: NSImage?
+    private var lastObservedTrackId: String?
+    private var lastObservedSection: SidebarSection?
+    private var lastObservedPathCount: Int = 0
     private var waveFlashResetTask: Task<Void, Never>?
     private var isWaveFlameFlashing = false
 
@@ -69,24 +152,158 @@ public final class YMTouchBarController: NSObject, NSTouchBarDelegate {
     }
 
     public func attachToWindow(_ window: NSWindow?) {
-        guard let window, !(window is NSPanel) else { return }
-        if window.touchBar !== touchBar {
-            window.touchBar = touchBar
-        }
         if NSApplication.shared.touchBar !== touchBar {
             NSApplication.shared.touchBar = touchBar
         }
+        guard let window, isEligibleAppWindow(window) else { return }
+
+        if window.touchBar !== touchBar {
+            window.touchBar = touchBar
+        }
+        if let wc = window.windowController, wc.touchBar !== touchBar {
+            wc.touchBar = touchBar
+        }
+        if let cvc = window.contentViewController {
+            attachTouchBarToViewControllerHierarchy(cvc)
+        }
+        if let cv = window.contentView {
+            assignTouchBar(to: cv)
+            attachTouchBarToHostingHierarchy(in: cv)
+        }
+        attachTouchBarToResponderChain(from: window.firstResponder, inside: window)
+        observeFirstResponderTouchBarIfNeeded(window.firstResponder)
+        observeFirstResponderIfNeeded(for: window)
+    }
+
+    private func assignTouchBar(to responder: NSResponder) {
+        if let textView = responder as? NSTextView {
+            if textView.allowsCharacterPickerTouchBarItem {
+                textView.allowsCharacterPickerTouchBarItem = false
+            }
+            if textView.isFieldEditor && textView.isAutomaticTextCompletionEnabled {
+                textView.isAutomaticTextCompletionEnabled = false
+            }
+        }
+        guard !isUpdatingResponderTouchBar else { return }
+        if responder.touchBar !== touchBar {
+            isUpdatingResponderTouchBar = true
+            responder.touchBar = touchBar
+            isUpdatingResponderTouchBar = false
+        }
+    }
+
+    private func attachTouchBarToViewControllerHierarchy(_ vc: NSViewController) {
+        assignTouchBar(to: vc)
+        for child in vc.children {
+            attachTouchBarToViewControllerHierarchy(child)
+        }
+    }
+
+    private func isEligibleAppWindow(_ window: NSWindow) -> Bool {
+        if window is NSPanel { return false }
+        let className = window.className
+        if className.contains("TouchBar") ||
+            className.contains("FunctionRow") ||
+            className.contains("Menu") ||
+            className.contains("Popover") ||
+            className.contains("Tooltip") ||
+            className.contains("StatusBar") {
+            return false
+        }
+        return window.level == .normal || window.sheetParent != nil
+    }
+
+    private func attachTouchBarToHostingHierarchy(in rootView: NSView) {
+        var stack: [NSView] = [rootView]
+        while let view = stack.popLast() {
+            let name = view.className
+            if name.contains("HostingView") ||
+                name.contains("PlatformViewHost") ||
+                name.contains("TextField") ||
+                view is NSTextView ||
+                view is NSTextField ||
+                view is NSClipView ||
+                view is NSSplitView ||
+                view is NSScrollView {
+                assignTouchBar(to: view)
+            }
+            stack.append(contentsOf: view.subviews)
+        }
+    }
+
+    private func attachTouchBarToResponderChain(from firstResponder: NSResponder?, inside window: NSWindow) {
+        var current: NSResponder? = firstResponder
+        var steps = 0
+        while let responder = current, steps < 48 {
+            steps += 1
+            if responder !== window {
+                assignTouchBar(to: responder)
+            }
+            if responder === window { break }
+            current = responder.nextResponder
+        }
+    }
+
+    private func observeFirstResponderTouchBarIfNeeded(_ responder: NSResponder?) {
+        guard let responder, responder is NSTextView || responder is NSTextField else {
+            if observedTouchBarResponder != nil {
+                firstResponderTouchBarObservation?.invalidate()
+                firstResponderTouchBarObservation = nil
+                observedTouchBarResponder = nil
+            }
+            return
+        }
+        if observedTouchBarResponder === responder, firstResponderTouchBarObservation != nil {
+            return
+        }
+
+        firstResponderTouchBarObservation?.invalidate()
+        observedTouchBarResponder = responder
+        firstResponderTouchBarObservation = responder.observe(\.touchBar, options: [.new]) { [weak self] target, _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.isUpdatingResponderTouchBar else { return }
+                if target.touchBar !== self.touchBar {
+                    self.assignTouchBar(to: target)
+                    self.scheduleDeferredAttach()
+                }
+            }
+        }
+    }
+
+    private func scheduleDeferredAttach() {
+        guard !hasScheduledDeferredAttach else { return }
+        hasScheduledDeferredAttach = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.hasScheduledDeferredAttach = false
+            self.attachToApplicationAndWindows()
+        }
+    }
+
+    private func observeFirstResponderIfNeeded(for window: NSWindow) {
+        let id = ObjectIdentifier(window)
+        guard firstResponderObservations[id] == nil else { return }
+        firstResponderObservations[id] = window.observe(\.firstResponder, options: [.new]) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                self?.attachToApplicationAndWindows()
+                self?.scheduleDeferredAttach()
+            }
+        }
+    }
+
+    private func pruneClosedWindowObservations() {
+        let openIds = Set(NSApp.windows.map { ObjectIdentifier($0) })
+        firstResponderObservations = firstResponderObservations.filter { openIds.contains($0.key) }
     }
 
     private func attachToApplicationAndWindows() {
         if NSApplication.shared.touchBar !== touchBar {
             NSApplication.shared.touchBar = touchBar
         }
-        for window in NSApp.windows where !(window is NSPanel) {
-            if WindowState.shared.isValidAppWindow(window) || window.isKeyWindow || window.isMainWindow {
-                if window.touchBar !== touchBar {
-                    window.touchBar = touchBar
-                }
+        pruneClosedWindowObservations()
+        for window in NSApp.windows where isEligibleAppWindow(window) {
+            if WindowState.shared.isValidAppWindow(window) || window.isKeyWindow || window.isMainWindow || window.sheetParent != nil {
+                attachToWindow(window)
             }
         }
     }
@@ -95,33 +312,57 @@ public final class YMTouchBarController: NSObject, NSTouchBarDelegate {
         let center = NotificationCenter.default
         let workspaceCenter = NSWorkspace.shared.notificationCenter
 
+        visibilityObservation = touchBar.observe(\.isVisible, options: [.old, .new]) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                self?.attachToApplicationAndWindows()
+            }
+        }
+
         let keyObs = center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.attachToApplicationAndWindows()
+                self?.scheduleDeferredAttach()
             }
         }
         let mainObs = center.addObserver(forName: NSWindow.didBecomeMainNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.attachToApplicationAndWindows()
+                self?.scheduleDeferredAttach()
+            }
+        }
+        let closeObs = center.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.pruneClosedWindowObservations()
             }
         }
         let activeObs = center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.attachToApplicationAndWindows()
+                self?.scheduleDeferredAttach()
                 self?.refreshAll(forceMetadata: false)
             }
         }
         let textBeginObs = center.addObserver(forName: NSText.didBeginEditingNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self,
-                      let textView = (NSApp.keyWindow?.firstResponder as? NSTextView)
-                        ?? (NSApp.mainWindow?.firstResponder as? NSTextView) else {
-                    return
-                }
-                // Keep player Touch Bar intact even while typing in Search / Settings fields
-                if textView.touchBar !== self.touchBar {
-                    textView.touchBar = self.touchBar
-                }
+                self?.attachToApplicationAndWindows()
+                self?.scheduleDeferredAttach()
+            }
+        }
+        let textEndObs = center.addObserver(forName: NSText.didEndEditingNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.attachToApplicationAndWindows()
+                self?.scheduleDeferredAttach()
+            }
+        }
+        let controlBeginObs = center.addObserver(forName: NSControl.textDidBeginEditingNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.attachToApplicationAndWindows()
+                self?.scheduleDeferredAttach()
+            }
+        }
+        let textSelectionObs = center.addObserver(forName: NSTextView.didChangeSelectionNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.attachToApplicationAndWindows()
             }
         }
         let spaceObs = workspaceCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -130,11 +371,15 @@ public final class YMTouchBarController: NSObject, NSTouchBarDelegate {
             }
         }
 
-        notificationObservers = [keyObs, mainObs, activeObs, textBeginObs, spaceObs]
+        notificationObservers = [
+            keyObs, mainObs, closeObs, activeObs,
+            textBeginObs, textEndObs, controlBeginObs, textSelectionObs, spaceObs
+        ]
     }
 
     private func makeMainTouchBar() -> NSTouchBar {
-        let bar = NSTouchBar()
+        let bar = YMProtectedTouchBar()
+        bar.allowConfigurationMutations = true
         bar.delegate = self
         bar.customizationIdentifier = .ymMainTouchBar
         bar.defaultItemIdentifiers = [
@@ -146,7 +391,8 @@ public final class YMTouchBarController: NSObject, NSTouchBarDelegate {
             .scrubber,
             .flexibleSpace,
             .lyricsButton,
-            .shuffleButton
+            .shuffleButton,
+            .otherItemsProxy
         ]
         bar.customizationAllowedItemIdentifiers = [
             .nowPlayingPill,
@@ -161,6 +407,7 @@ public final class YMTouchBarController: NSObject, NSTouchBarDelegate {
             .fixedSpaceLarge,
             .flexibleSpace
         ]
+        bar.allowConfigurationMutations = false
         return bar
     }
 
@@ -369,6 +616,8 @@ public final class YMTouchBarController: NSObject, NSTouchBarDelegate {
             _ = theme.currentTheme
             _ = theme.resolvedPalette
             _ = coordinator.isLyricsPresented
+            _ = coordinator.selectedSection
+            _ = coordinator.path
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -461,6 +710,20 @@ public final class YMTouchBarController: NSObject, NSTouchBarDelegate {
 
     private func refreshAll(forceMetadata: Bool) {
         let track = AudioPlayerEngine.shared.currentTrack
+        let coordinator = NavigationCoordinator.shared
+        let section = coordinator.selectedSection
+        let pathCount = coordinator.path.count
+        if forceMetadata ||
+            track?.id != lastObservedTrackId ||
+            section != lastObservedSection ||
+            pathCount != lastObservedPathCount {
+            lastObservedTrackId = track?.id
+            lastObservedSection = section
+            lastObservedPathCount = pathCount
+            attachToApplicationAndWindows()
+            scheduleDeferredAttach()
+        }
+
         let coverUri = track?.effectiveCoverUri
         if forceMetadata || coverUri != loadedArtworkUri {
             loadedArtworkUri = coverUri

@@ -12,6 +12,14 @@ import Observation
 public final class AudioPlayerEngine {
     public static let shared = AudioPlayerEngine()
 
+    public typealias StreamResolver = @Sendable (String, YMAudioQualityPreset, YMAudioCodecPreference, Bool) async throws -> YMNetworkClient.YMResolvedAudioStream
+
+    public struct PreparedHandoffStream: Sendable {
+        public let track: YMTrack
+        public let resolvedStream: YMNetworkClient.YMResolvedAudioStream
+        public let positionSeconds: Double
+    }
+
     // MARK: - State
 
     public let progressTracker = PlaybackProgressTracker()
@@ -24,6 +32,16 @@ public final class AudioPlayerEngine {
     public var qualitySettings: AudioQualitySettings = .shared
     public private(set) var currentStreamInfo: YMDownloadInfo?
     public private(set) var availableStreamInfos: [YMDownloadInfo] = []
+
+    // FlowSync v1 Single Active Owner & Remote Controller state
+    public private(set) var isRemoteControlled: Bool = false
+    public var repeatMode: FlowSyncRepeatMode = .off
+    public private(set) var lastPlayActionAtMs: Int64?
+    public private(set) var queueVersion: Int64 = 1
+    public private(set) var remoteQueueWindowStart: Int = 0
+    public private(set) var remoteTotalQueueCount: Int = 0
+    public private(set) var remoteOutputInfo: AudioOutputInfoDTO?
+    public private(set) var lastAppliedMicroFadeMs: Int?
 
     public var activeWaveContext: YMWaveContext = .myWaveDefault
     public var activeWaveVibe: YMWaveVibePreset = .defaultWave
@@ -83,7 +101,15 @@ public final class AudioPlayerEngine {
                 volume = clamped
                 return
             }
+            if isSuppressingVolumeSideEffects {
+                return
+            }
+            if isRemoteControlled {
+                onRemoteCommand?(.setVolume(clamped))
+                return
+            }
             applyEffectiveVolumes()
+            onLocalStateChanged?()
             if Self.isRunningTests {
                 UserDefaults.standard.set(clamped, forKey: Self.volumeDefaultsKey)
             } else {
@@ -95,6 +121,25 @@ public final class AudioPlayerEngine {
                 }
             }
         }
+    }
+
+    public var livePlaybackTimeSeconds: Double {
+        isRemoteControlled ? progressTracker.currentTime : actualPlaybackTime
+    }
+
+    public var liveDurationSeconds: Double {
+        if !isRemoteControlled {
+            if isUsingHALForCurrentTrack, halPlayer.duration.isFinite, halPlayer.duration > 0 {
+                return halPlayer.duration
+            }
+            if let itemDur = player.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 0 {
+                return itemDur
+            }
+        }
+        if progressTracker.duration.isFinite, progressTracker.duration > 0 {
+            return progressTracker.duration
+        }
+        return Double(max(0, currentTrack?.durationMs ?? 0)) / 1000.0
     }
 
     private var actualPlaybackTime: Double {
@@ -118,9 +163,12 @@ public final class AudioPlayerEngine {
     public var onTrackSkipped: (@Sendable (YMTrack, Double) -> Void)?
     public var onQueueNeedsMoreTracks: (@Sendable () -> Void)?
     public var onWaveTrackOutcome: (@MainActor (YMTrack, YMWaveTrackOutcome) -> Void)?
+    public var onRemoteCommand: (@MainActor (CommandPayload) -> Void)?
+    public var onLocalStateChanged: (@MainActor () -> Void)?
 
     // MARK: - Internal Player Resources & Crossfade Engine
 
+    @ObservationIgnored private let streamResolver: StreamResolver
     @ObservationIgnored private var player = AVPlayer()
     @ObservationIgnored private var outgoingPlayer: AVPlayer?
     @ObservationIgnored private let halPlayer = CoreAudioHALPlayer()
@@ -128,6 +176,11 @@ public final class AudioPlayerEngine {
     @ObservationIgnored private var halPlayTask: Task<Void, Never>?
     @ObservationIgnored private var halSettingsReloadTask: Task<Void, Never>?
     @ObservationIgnored private var crossfadeTimer: Timer?
+    @ObservationIgnored private var handoffFadeTask: Task<Void, Never>?
+    @ObservationIgnored private var preparedHandoffStream: PreparedHandoffStream?
+    @ObservationIgnored private var handoffStandbyPlayer: AVPlayer?
+    @ObservationIgnored private var handoffStandbyItem: AVPlayerItem?
+    @ObservationIgnored private var isSuppressingVolumeSideEffects: Bool = false
     @ObservationIgnored private var isCrossfading: Bool = false
     @ObservationIgnored private var currentFadeGain: Float = 1.0
     @ObservationIgnored private var outgoingFadeGain: Float = 0.0
@@ -190,7 +243,15 @@ public final class AudioPlayerEngine {
         return "queue"
     }
 
-    public init() {
+    public init(streamResolver: StreamResolver? = nil) {
+        self.streamResolver = streamResolver ?? { trackId, preset, codec, forceRefresh in
+            try await YMNetworkClient.shared.resolveAudioStream(
+                for: trackId,
+                preset: preset,
+                codecPreference: codec,
+                forceRefresh: forceRefresh
+            )
+        }
         if UserDefaults.standard.object(forKey: Self.volumeDefaultsKey) != nil {
             let saved = UserDefaults.standard.float(forKey: Self.volumeDefaultsKey)
             self.volume = max(0, min(1, saved))
@@ -207,6 +268,13 @@ public final class AudioPlayerEngine {
 
     public func cleanup() {
         cancelCrossfade(stopOutgoing: true)
+        handoffFadeTask?.cancel()
+        handoffFadeTask = nil
+        preparedHandoffStream = nil
+        handoffStandbyPlayer?.pause()
+        handoffStandbyPlayer?.replaceCurrentItem(with: nil)
+        handoffStandbyPlayer = nil
+        handoffStandbyItem = nil
         activeOfflineLoaderDelegate?.invalidate()
         activeOfflineLoaderDelegate = nil
         isCurrentItemOffline = false
@@ -227,6 +295,8 @@ public final class AudioPlayerEngine {
         volumePersistTask?.cancel()
         volumePersistTask = nil
         cleanupObservers()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
     }
 
     private func applyEffectiveVolumes() {
@@ -307,6 +377,12 @@ public final class AudioPlayerEngine {
     // MARK: - Queue & Playback Control
 
     public func setQueue(_ newQueue: [YMTrack], startingAt index: Int = 0, keepShuffle: Bool = false) {
+        if isRemoteControlled {
+            let syncTracks = newQueue.map { SyncTrackDTO(from: $0) }
+            let clamped = newQueue.isEmpty ? 0 : max(0, min(index, newQueue.count - 1))
+            onRemoteCommand?(.playTrackContext(tracks: syncTracks, startIndex: clamped, sourceTitle: nil))
+            return
+        }
         if newQueue.isEmpty {
             stopAndClear()
             return
@@ -319,6 +395,7 @@ public final class AudioPlayerEngine {
             self.unshuffledQueue = [] // Не дублируем память, пока Shuffle не включен
         }
         self.queue = newQueue
+        self.queueVersion &+= 1
         self.currentIndex = max(0, min(index, newQueue.count - 1))
         playTrack(at: self.currentIndex)
     }
@@ -518,6 +595,7 @@ public final class AudioPlayerEngine {
         pendingWaveAdvance = false
 
         self.queue.append(contentsOf: tracks)
+        self.queueVersion &+= 1
         if isWaveMode && currentIndex > 40 {
             // Очищаем прослушанные треки волны раньше (порог 40 вместо 100)
             let dropCount = currentIndex - 10
@@ -530,6 +608,9 @@ public final class AudioPlayerEngine {
         }
 
         syncNowPlayingQueue()
+        if !isRemoteControlled {
+            onLocalStateChanged?()
+        }
 
         if isWaveMode && wasWaitingForWaveAdvance && currentIndex + 1 < queue.count {
             playTrack(at: currentIndex + 1)
@@ -537,6 +618,11 @@ public final class AudioPlayerEngine {
     }
 
     public func playTrack(at index: Int) {
+        if isRemoteControlled {
+            guard index >= 0 && index < queue.count else { return }
+            onRemoteCommand?(.playQueueIndex(remoteQueueWindowStart + index))
+            return
+        }
         guard checkSubscriptionEligibility() else { return }
         guard index >= 0 && index < queue.count else { return }
         cancelCrossfade(stopOutgoing: true)
@@ -568,9 +654,11 @@ public final class AudioPlayerEngine {
         self.lastObservedPlaybackTime = 0
         self.lastPublishedProgressTime = 0
         self.trackStartTimestamp = Date()
+        self.lastPlayActionAtMs = Int64(Date().timeIntervalSince1970 * 1000)
         self.progressTracker.reset()
 
         loadAndPlay(track: track, seekTo: nil, isInitialTrackStart: true)
+        onLocalStateChanged?()
 
         // Check if queue needs more items from Rotor / Station or paginated non-wave source
         if isWaveMode && queue.count - currentIndex <= 2 {
@@ -581,6 +669,10 @@ public final class AudioPlayerEngine {
     }
 
     public func togglePlayPause() {
+        if isRemoteControlled {
+            onRemoteCommand?(.togglePlayPause())
+            return
+        }
         if isPlaying {
             pause()
         } else {
@@ -589,6 +681,10 @@ public final class AudioPlayerEngine {
     }
 
     public func play() {
+        if isRemoteControlled {
+            onRemoteCommand?(.play())
+            return
+        }
         guard checkSubscriptionEligibility() else { return }
         guard currentTrack != nil else { return }
         if isUsingHALForCurrentTrack {
@@ -602,8 +698,10 @@ public final class AudioPlayerEngine {
                         self.applyHALMetadata(meta, isActivePlayback: true)
                     }
                     self.trackStartTimestamp = Date()
+                    self.lastPlayActionAtMs = Int64(Date().timeIntervalSince1970 * 1000)
                     self.isPlaying = true
                     NowPlayingController.shared.updatePlaybackState(isPlaying: true, currentTime: self.actualPlaybackTime)
+                    self.onLocalStateChanged?()
                 } catch {
                     guard !Task.isCancelled else { return }
                     print("[AudioEngine] HAL resume error: \(error)")
@@ -620,15 +718,21 @@ public final class AudioPlayerEngine {
         if !isPlaying {
             trackStartTimestamp = Date()
         }
+        lastPlayActionAtMs = Int64(Date().timeIntervalSince1970 * 1000)
         player.play()
         if isCrossfading {
             outgoingPlayer?.play()
         }
         isPlaying = true
         NowPlayingController.shared.updatePlaybackState(isPlaying: true, currentTime: actualPlaybackTime)
+        onLocalStateChanged?()
     }
 
     public func pause() {
+        if isRemoteControlled {
+            onRemoteCommand?(.pause())
+            return
+        }
         recordPlaybackSession() // Fix: Record played seconds BEFORE setting isPlaying = false!
         halPlayTask?.cancel()
         halPlayTask = nil
@@ -638,6 +742,7 @@ public final class AudioPlayerEngine {
             isVolumeBypassedForBitPerfect = false
             isPlaying = false
             NowPlayingController.shared.updatePlaybackState(isPlaying: false, currentTime: actualPlaybackTime)
+            onLocalStateChanged?()
             return
         }
         player.pause()
@@ -646,10 +751,18 @@ public final class AudioPlayerEngine {
         }
         isPlaying = false
         NowPlayingController.shared.updatePlaybackState(isPlaying: false, currentTime: actualPlaybackTime)
+        onLocalStateChanged?()
     }
 
     public func stopAndClear() {
         cancelCrossfade(stopOutgoing: true)
+        handoffFadeTask?.cancel()
+        handoffFadeTask = nil
+        preparedHandoffStream = nil
+        handoffStandbyPlayer?.pause()
+        handoffStandbyPlayer?.replaceCurrentItem(with: nil)
+        handoffStandbyPlayer = nil
+        handoffStandbyItem = nil
         activeOfflineLoaderDelegate?.invalidate()
         activeOfflineLoaderDelegate = nil
         isCurrentItemOffline = false
@@ -670,11 +783,14 @@ public final class AudioPlayerEngine {
         player.replaceCurrentItem(with: nil)
         isPlaying = false
         isLoading = false
+        isRemoteControlled = false
         currentTrack = nil
         queue = []
+        queueVersion &+= 1
         currentIndex = 0
         isWaveMode = false
         isShuffleEnabled = false
+        repeatMode = .off
         unshuffledQueue = []
         activeWaveContext = .myWaveDefault
         activeWaveVibe = .defaultWave
@@ -686,11 +802,18 @@ public final class AudioPlayerEngine {
         availableStreamInfos = []
         currentAudioFormatDetails = nil
         nextPreloadedStream = nil
+        remoteOutputInfo = nil
+        remoteQueueWindowStart = 0
+        remoteTotalQueueCount = 0
         progressTracker.reset()
         NowPlayingController.shared.clearNowPlaying()
     }
 
     public func next() {
+        if isRemoteControlled {
+            onRemoteCommand?(.next())
+            return
+        }
         if currentIndex + 1 < queue.count {
             pendingWaveAdvance = false
             pendingContinuationAdvance = false
@@ -700,10 +823,16 @@ public final class AudioPlayerEngine {
             onQueueNeedsMoreTracks?()
         } else if queueContinuationProvider != nil {
             triggerQueueContinuation(advanceWhenReady: true)
+        } else if repeatMode == .all && !queue.isEmpty {
+            playTrack(at: 0)
         }
     }
 
     public func previous() {
+        if isRemoteControlled {
+            onRemoteCommand?(.previous())
+            return
+        }
         // If track played for > 3 seconds, restart current track
         if actualPlaybackTime > 3.0 {
             seek(to: 0)
@@ -724,6 +853,12 @@ public final class AudioPlayerEngine {
 
     public func seek(to seconds: Double) {
         guard seconds.isFinite && seconds >= 0 else { return }
+        if isRemoteControlled {
+            let clamped = max(0, seconds)
+            progressTracker.currentTime = clamped
+            onRemoteCommand?(.seek(positionMs: Int64(clamped * 1000)))
+            return
+        }
         cancelCrossfade(stopOutgoing: true)
         progressTracker.currentTime = seconds
         progressTracker.seekLockUntil = Date().addingTimeInterval(0.4)
@@ -733,6 +868,7 @@ public final class AudioPlayerEngine {
             halPlayer.seek(to: seconds)
             progressTracker.seekLockUntil = .distantPast
             NowPlayingController.shared.updatePlaybackPosition(seconds: seconds, isPlaying: isPlaying)
+            onLocalStateChanged?()
             return
         }
         let cmTime = CMTime(seconds: seconds, preferredTimescale: 600)
@@ -744,13 +880,27 @@ public final class AudioPlayerEngine {
                 self.lastObservedPlaybackTime = seconds
                 self.lastPublishedProgressTime = seconds
                 NowPlayingController.shared.updatePlaybackPosition(seconds: seconds, isPlaying: self.isPlaying)
+                self.onLocalStateChanged?()
             }
         }
+    }
+
+    public func setRepeatMode(_ mode: FlowSyncRepeatMode) {
+        if isRemoteControlled {
+            onRemoteCommand?(.setRepeat(mode))
+            return
+        }
+        self.repeatMode = mode
+        onLocalStateChanged?()
     }
 
     // MARK: - Shuffle Controls
 
     public func toggleShuffle() {
+        if isRemoteControlled {
+            onRemoteCommand?(.toggleShuffle())
+            return
+        }
         if isWaveMode {
             isShuffleEnabled = false
             return
@@ -789,7 +939,9 @@ public final class AudioPlayerEngine {
             self.hasPrefetchedNextTrack = false
             self.nextPreloadedStream = nil
         }
+        self.queueVersion &+= 1
         syncNowPlayingQueue()
+        onLocalStateChanged?()
     }
 
     public func playShuffled(_ tracks: [YMTrack]) {
@@ -818,25 +970,47 @@ public final class AudioPlayerEngine {
     }
 
     public func startWave(forTrack track: YMTrack) {
-        guard checkSubscriptionEligibility() else { return }
         let context = YMWaveContext.forTrack(track)
+        if isRemoteControlled {
+            onRemoteCommand?(.startWave(context: WaveContextDTO(from: context), vibe: activeWaveVibe.rawValue))
+            return
+        }
+        guard checkSubscriptionEligibility() else { return }
         onStartCustomWaveRequested?(context, nil)
     }
 
     public func startWave(forPlaylist playlist: YMPlaylist, tracks: [YMTrack]) {
-        guard checkSubscriptionEligibility() else { return }
         let sampleIds = tracks.filter { !$0.isPlaceholder && !$0.isSpacer }.shuffled().prefix(5).map(\.id)
         let context = YMWaveContext.forPlaylist(playlist, sampleTrackIds: Array(sampleIds))
+        if isRemoteControlled {
+            onRemoteCommand?(.startWave(context: WaveContextDTO(from: context), vibe: activeWaveVibe.rawValue))
+            return
+        }
+        guard checkSubscriptionEligibility() else { return }
         onStartCustomWaveRequested?(context, nil)
     }
 
     public func startWave(forArtist artist: YMArtist) {
-        guard checkSubscriptionEligibility() else { return }
         let context = YMWaveContext.forArtist(artist)
+        if isRemoteControlled {
+            onRemoteCommand?(.startWave(context: WaveContextDTO(from: context), vibe: activeWaveVibe.rawValue))
+            return
+        }
+        guard checkSubscriptionEligibility() else { return }
         onStartCustomWaveRequested?(context, nil)
     }
 
     public func applyWaveTuning(_ signal: YMWaveTuningSignal, for targetTrack: YMTrack? = nil) {
+        if isRemoteControlled {
+            let signalDTO: WaveTuningSignalDTO
+            switch signal {
+            case .moreLikeThis: signalDTO = .moreLikeThis
+            case .lessLikeThis: signalDTO = .lessLikeThis
+            case .moreDiversity: signalDTO = .moreDiversity
+            }
+            onRemoteCommand?(.waveTuning(signalDTO))
+            return
+        }
         guard isWaveMode, let track = targetTrack ?? currentTrack else { return }
         switch signal {
         case .moreLikeThis:
@@ -867,6 +1041,23 @@ public final class AudioPlayerEngine {
 
     // MARK: - Stream Loading & Expired Token Recovery
 
+    /// Never allow direct CoreAudioHALPlayer (AUHAL) for Bluetooth or AirPlay outputs.
+    public nonisolated static func shouldUseHAL(
+        settingsUseHAL: Bool,
+        resolvedTransport: AudioTransportKind?
+    ) -> Bool {
+        guard settingsUseHAL else { return false }
+        if let transport = resolvedTransport, transport == .bluetooth || transport == .airPlay {
+            return false
+        }
+        return true
+    }
+
+    private var effectiveUseHAL: Bool {
+        let transport = CoreAudioDeviceManager.shared.resolveDevice(preferredUID: qualitySettings.audioOutputDeviceUID)?.transport
+        return Self.shouldUseHAL(settingsUseHAL: qualitySettings.usesDirectHALBackend, resolvedTransport: transport)
+    }
+
     private func loadAndPlay(track: YMTrack, seekTo seekSeconds: Double?, autoPlay: Bool = true, forceRefresh: Bool = false, isInitialTrackStart: Bool = true) {
         guard checkSubscriptionEligibility() else { return }
         loadTask?.cancel()
@@ -879,8 +1070,9 @@ public final class AudioPlayerEngine {
         self.isLoading = true
         let initialDuration = Double(track.durationMs ?? 0) / 1000.0
         self.progressTracker.update(currentTime: seekSeconds ?? 0, duration: initialDuration)
+        TrackAIMetadataStore.shared.ensureLoaded(trackId: track.id, priority: .high)
 
-        let useHAL = qualitySettings.usesDirectHALBackend
+        let useHAL = effectiveUseHAL
         if !useHAL {
             halPlayer.stopAndRelease()
             clearHALState()
@@ -957,11 +1149,11 @@ public final class AudioPlayerEngine {
                 self.nextPreloadedStream = nil
             } else {
                 do {
-                    resolvedStream = try await YMNetworkClient.shared.resolveAudioStream(
-                        for: track.id,
-                        preset: self.qualitySettings.preset,
-                        codecPreference: self.qualitySettings.codecPreference,
-                        forceRefresh: forceRefresh
+                    resolvedStream = try await self.streamResolver(
+                        track.id,
+                        self.qualitySettings.preset,
+                        self.qualitySettings.codecPreference,
+                        forceRefresh
                     )
                 } catch {
                     print("[AudioEngine] Error resolving stream URL for track \(track.id): \(error)")
@@ -1179,7 +1371,14 @@ public final class AudioPlayerEngine {
         }
     }
 
-    private func attachPlayerItem(with url: URL, for track: YMTrack, seekTo seekSeconds: Double?, autoPlay: Bool = true, isInitialTrackStart: Bool = true) {
+    private func attachPlayerItem(
+        with url: URL,
+        for track: YMTrack,
+        seekTo seekSeconds: Double?,
+        autoPlay: Bool = true,
+        isInitialTrackStart: Bool = true,
+        fadeInDurationMs: Int? = nil
+    ) {
         var assetOptions: [String: Any] = [:]
         if let codec = currentStreamInfo?.codec.lowercased() {
             if codec == "flac" {
@@ -1196,7 +1395,8 @@ public final class AudioPlayerEngine {
             for: track,
             seekTo: seekSeconds,
             autoPlay: autoPlay,
-            isInitialTrackStart: isInitialTrackStart
+            isInitialTrackStart: isInitialTrackStart,
+            fadeInDurationMs: fadeInDurationMs
         )
     }
 
@@ -1206,7 +1406,8 @@ public final class AudioPlayerEngine {
         for track: YMTrack,
         seekTo seekSeconds: Double?,
         autoPlay: Bool = true,
-        isInitialTrackStart: Bool = true
+        isInitialTrackStart: Bool = true,
+        fadeInDurationMs: Int? = nil
     ) {
         detachItemObservers()
         if let previousDelegate = activeOfflineLoaderDelegate, previousDelegate !== offlineDelegate {
@@ -1302,7 +1503,11 @@ public final class AudioPlayerEngine {
                 MainActor.assumeIsolated {
                     guard let self = self, let item = item, self.player.currentItem === item else { return }
                     if autoPlay {
-                        self.player.play()
+                        if let fadeMs = fadeInDurationMs, fadeMs > 0 {
+                            self.startPlaybackWithMicroFadeIn(durationMs: fadeMs)
+                        } else {
+                            self.player.play()
+                        }
                         self.isPlaying = true
                         self.trackStartTimestamp = Date()
                     } else {
@@ -1319,7 +1524,11 @@ public final class AudioPlayerEngine {
             }
         } else {
             if autoPlay {
-                player.play()
+                if let fadeMs = fadeInDurationMs, fadeMs > 0 {
+                    startPlaybackWithMicroFadeIn(durationMs: fadeMs)
+                } else {
+                    player.play()
+                }
                 isPlaying = true
                 trackStartTimestamp = Date()
             } else {
@@ -1379,11 +1588,18 @@ public final class AudioPlayerEngine {
     }
 
     private func handleTrackDidFinish() {
-        guard let track = currentTrack else { return }
+        guard !isRemoteControlled, let track = currentTrack else { return }
         recordPlaybackSession()
         onTrackFinished?(track, accumulatedPlayedSeconds)
         if isWaveMode {
             onWaveTrackOutcome?(track, .finished(playedSeconds: accumulatedPlayedSeconds))
+        }
+        if repeatMode == .one && !isWaveMode {
+            accumulatedPlayedSeconds = 0
+            trackStartTimestamp = Date()
+            seek(to: 0)
+            play()
+            return
         }
         suppressNextSkipTelemetry = true
         next()
@@ -1431,16 +1647,16 @@ public final class AudioPlayerEngine {
             guard let self = self else { return }
             do {
                 let codecPref: YMAudioCodecPreference = shouldFallbackToMp3 ? .mp3 : self.qualitySettings.codecPreference
-                let resolved = try await YMNetworkClient.shared.resolveAudioStream(
-                    for: track.id,
-                    preset: shouldFallbackToMp3 ? .high320 : self.qualitySettings.preset,
-                    codecPreference: codecPref,
-                    forceRefresh: true
+                let resolved = try await self.streamResolver(
+                    track.id,
+                    shouldFallbackToMp3 ? .high320 : self.qualitySettings.preset,
+                    codecPref,
+                    true
                 )
                 guard !Task.isCancelled, self.currentTrack?.id == track.id else { return }
                 self.currentStreamInfo = resolved.downloadInfo
                 self.availableStreamInfos = resolved.allAvailableInfos
-                if self.qualitySettings.usesDirectHALBackend && self.currentStreamRetryCount < 2 {
+                if self.effectiveUseHAL && self.currentStreamRetryCount < 2 {
                     await self.startHALPlayback(
                         track: track,
                         seekTo: interruptedPosition,
@@ -1465,8 +1681,8 @@ public final class AudioPlayerEngine {
     // MARK: - Periodic Time & Preload Observer
 
     private var isHostWindowVisible: Bool {
-        guard !NSApp.isHidden else { return false }
-        guard let window = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: { $0.isVisible && !$0.isMiniaturized }) else {
+        guard let app = NSApp, !app.isHidden else { return false }
+        guard let window = app.keyWindow ?? app.mainWindow ?? app.windows.first(where: { $0.isVisible && !$0.isMiniaturized }) else {
             return false
         }
         return !window.isMiniaturized && window.occlusionState.contains(.visible)
@@ -1717,7 +1933,7 @@ public final class AudioPlayerEngine {
                 guard !Task.isCancelled, self.currentTrack?.id == track.id else { return }
                 self.currentStreamInfo = resolved.downloadInfo
                 self.availableStreamInfos = resolved.allAvailableInfos
-                if self.qualitySettings.usesDirectHALBackend {
+                if self.effectiveUseHAL {
                     await self.startHALPlayback(
                         track: track,
                         seekTo: interruptedPosition,
@@ -1859,7 +2075,7 @@ public final class AudioPlayerEngine {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self = self else { return }
+                guard let self = self, !self.isRemoteControlled else { return }
                 self.sleepTimestamp = Date()
                 self.wasPlayingBeforeSleep = self.isPlaying
                 if self.isPlaying {
@@ -1874,7 +2090,7 @@ public final class AudioPlayerEngine {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self = self else { return }
+                guard let self = self, !self.isRemoteControlled else { return }
                 if self.wasPlayingBeforeSleep {
                     let sleepDuration = self.sleepTimestamp.map { Date().timeIntervalSince($0) } ?? 0
                     if sleepDuration > 120 && self.currentTrack != nil && !self.isCurrentItemOffline {
@@ -2002,6 +2218,415 @@ public final class AudioPlayerEngine {
         if let stallObs = itemStalledObserver {
             NotificationCenter.default.removeObserver(stallObs)
             itemStalledObserver = nil
+        }
+    }
+
+    // MARK: - FlowSync v1 Handoff, Micro-Fade & Remote Controller Support
+
+    /// Pre-resolves stream URL/cache and pre-buffers AVPlayerItem for an incoming `handoff_prepare` without disturbing active playback.
+    public func prepareForHandoff(track: YMTrack, positionSeconds: Double) async throws -> PreparedHandoffStream {
+        let resolved = try await streamResolver(
+            track.id,
+            qualitySettings.preset,
+            qualitySettings.codecPreference,
+            false
+        )
+        let clampedPos = max(0, positionSeconds)
+        let prepared = PreparedHandoffStream(
+            track: track,
+            resolvedStream: resolved,
+            positionSeconds: clampedPos
+        )
+        self.preparedHandoffStream = prepared
+
+        // Pre-buffer AVPlayerItem on an offscreen muted AVPlayer while peer is still playing
+        var assetOptions: [String: Any] = [:]
+        let codec = resolved.downloadInfo.codec.lowercased()
+        if codec == "flac" {
+            assetOptions["AVURLAssetOutOfBandMIMETypeKey"] = "audio/flac"
+        } else if codec.contains("mp4") || codec == "aac" || codec == "he-aac" {
+            assetOptions["AVURLAssetOutOfBandMIMETypeKey"] = "audio/mp4"
+        }
+        let asset = AVURLAsset(url: resolved.url, options: assetOptions.isEmpty ? nil : assetOptions)
+        let standbyItem = AVPlayerItem(asset: asset)
+        let standby = handoffStandbyPlayer ?? AVPlayer()
+        standby.isMuted = true
+        standby.volume = 0
+        standby.pause()
+        standby.replaceCurrentItem(with: standbyItem)
+        if clampedPos > 0 {
+            await standby.seek(to: CMTime(seconds: clampedPos, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        // Give AVFoundation up to 800ms to buffer headers & frames at clampedPos
+        for _ in 0..<16 {
+            if Task.isCancelled || standbyItem.status != .unknown { break }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        if standbyItem.status == .readyToPlay {
+            handoffStandbyPlayer = standby
+            handoffStandbyItem = standbyItem
+        } else {
+            standby.replaceCurrentItem(with: nil)
+            handoffStandbyItem = nil
+        }
+
+        return prepared
+    }
+
+    public func discardPreparedHandoff() {
+        preparedHandoffStream = nil
+        handoffStandbyPlayer?.pause()
+        handoffStandbyPlayer?.replaceCurrentItem(with: nil)
+        handoffStandbyItem = nil
+    }
+
+    /// Commits an incoming handoff on Mac using a 150 ms micro-fade-in (never inter-track crossfade).
+    public func commitPreparedHandoff(
+        snapshot: PlaybackStateSnapshot,
+        exactPositionSeconds: Double,
+        shouldPlay: Bool,
+        fadeInDurationMs: Int = 150
+    ) async {
+        cancelCrossfade(stopOutgoing: true)
+        loadTask?.cancel()
+        prefetchTask?.cancel()
+        handoffFadeTask?.cancel()
+        halPlayTask?.cancel()
+        halSettingsReloadTask?.cancel()
+
+        self.isRemoteControlled = false
+        self.remoteOutputInfo = nil
+        if timeObserverToken == nil {
+            setupTimeObserver()
+        }
+        self.repeatMode = snapshot.repeatMode
+        self.isShuffleEnabled = snapshot.isShuffled
+        self.isWaveMode = snapshot.rotorState?.isWaveActive ?? false
+        if let rotor = snapshot.rotorState {
+            self.activeWaveContext = rotor.context.toYMWaveContext()
+            self.activeWaveVibe = YMWaveVibePreset(rawValue: rotor.vibe) ?? .defaultWave
+        }
+        self.isSuppressingVolumeSideEffects = true
+        self.volume = max(0, min(1, snapshot.volume))
+        self.isSuppressingVolumeSideEffects = false
+        applyEffectiveVolumes()
+
+        if let window = snapshot.queueWindow, !window.isEmpty {
+            self.queue = window.map { $0.toYMTrack() }
+            let relativeIndex = snapshot.currentQueueIndex - snapshot.queueWindowStart
+            self.currentIndex = max(0, min(relativeIndex, self.queue.count - 1))
+            self.queueVersion &+= 1
+        } else if let trackDto = snapshot.currentTrack {
+            let ymTrack = trackDto.toYMTrack()
+            if self.queue.isEmpty {
+                self.queue = [ymTrack]
+                self.currentIndex = 0
+                self.queueVersion &+= 1
+            } else if let foundIdx = self.queue.firstIndex(where: { OfflineTrackID.clean($0.id) == OfflineTrackID.clean(ymTrack.id) }) {
+                self.currentIndex = foundIdx
+            } else {
+                self.queue = [ymTrack]
+                self.currentIndex = 0
+                self.queueVersion &+= 1
+            }
+        }
+
+        self.remoteQueueWindowStart = 0
+        self.remoteTotalQueueCount = self.queue.count
+
+        guard let track = snapshot.currentTrack?.toYMTrack() ?? (self.queue.indices.contains(self.currentIndex) ? self.queue[self.currentIndex] : nil) else {
+            self.currentTrack = nil
+            self.isPlaying = false
+            self.isLoading = false
+            self.progressTracker.reset()
+            return
+        }
+
+        self.currentTrack = track
+        self.hasPrefetchedNextTrack = false
+        self.currentStreamRetryCount = 0
+        self.accumulatedPlayedSeconds = 0
+        self.lastObservedPlaybackTime = exactPositionSeconds
+        self.lastPublishedProgressTime = exactPositionSeconds
+        self.trackStartTimestamp = Date()
+        if shouldPlay {
+            self.lastPlayActionAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+        }
+
+        let durationSeconds = Double(snapshot.durationMs > 0 ? snapshot.durationMs : Int64(track.durationMs ?? 0)) / 1000.0
+        self.progressTracker.update(currentTime: exactPositionSeconds, duration: durationSeconds)
+
+        var resolvedStream: YMNetworkClient.YMResolvedAudioStream?
+        var preparedPos: Double? = nil
+        if let prepared = self.preparedHandoffStream, prepared.track.id == track.id {
+            resolvedStream = prepared.resolvedStream
+            preparedPos = prepared.positionSeconds
+            self.preparedHandoffStream = nil
+        } else {
+            self.preparedHandoffStream = nil
+            resolvedStream = try? await streamResolver(
+                track.id,
+                qualitySettings.preset,
+                qualitySettings.codecPreference,
+                false
+            )
+        }
+
+        let readyStandbyItem = (handoffStandbyItem?.status == .readyToPlay && resolvedStream != nil) ? handoffStandbyItem : nil
+        handoffStandbyPlayer?.pause()
+        handoffStandbyPlayer?.replaceCurrentItem(with: nil)
+        handoffStandbyItem = nil
+
+        guard let stream = resolvedStream else {
+            self.halPlayer.stopAndRelease()
+            self.clearHALState()
+            self.isLoading = false
+            self.isPlaying = false
+            return
+        }
+
+        self.currentStreamInfo = stream.downloadInfo
+        self.availableStreamInfos = stream.allAvailableInfos
+
+        // Stop any prior HAL session before starting handoff stream
+        self.halPlayer.stopAndRelease()
+        self.clearHALState()
+        if let prebufferedAsset = readyStandbyItem?.asset as? AVURLAsset {
+            let needsSeek = preparedPos.map { abs($0 - exactPositionSeconds) > 0.45 } ?? true
+            self.attachPreparedAsset(
+                prebufferedAsset,
+                offlineDelegate: nil,
+                for: track,
+                seekTo: needsSeek ? exactPositionSeconds : (preparedPos ?? exactPositionSeconds),
+                autoPlay: shouldPlay,
+                isInitialTrackStart: true,
+                fadeInDurationMs: shouldPlay ? fadeInDurationMs : nil
+            )
+        } else {
+            self.attachPlayerItem(
+                with: stream.url,
+                for: track,
+                seekTo: exactPositionSeconds,
+                autoPlay: shouldPlay,
+                isInitialTrackStart: true,
+                fadeInDurationMs: shouldPlay ? fadeInDurationMs : nil
+            )
+        }
+
+        if self.isWaveMode && (self.queue.count - 1 - self.currentIndex) <= 2 {
+            self.onQueueNeedsMoreTracks?()
+        } else {
+            self.maybePrefetchQueueContinuation()
+        }
+    }
+
+    /// Fades out active playback over 150 ms, pauses local player, releases CoreAudio HAL / Hog Mode,
+    /// and switches engine to `isRemoteControlled = true`.
+    public func fadeOutAndPauseForHandoff(durationMs: Int = 150) async {
+        // Set remote-controlled flag immediately so no skip/finish telemetry fires during fade/pause.
+        self.isRemoteControlled = true
+        self.cancelCrossfade(stopOutgoing: true)
+        self.loadTask?.cancel()
+        self.prefetchTask?.cancel()
+        self.handoffFadeTask?.cancel()
+        self.halPlayTask?.cancel()
+        self.halSettingsReloadTask?.cancel()
+        self.preparedHandoffStream = nil
+
+        if isPlaying && durationMs > 0 {
+            let steps = 6
+            let stepDuration = Duration.milliseconds(max(10, durationMs / steps))
+            let startVol = self.volume
+            for step in 1...steps {
+                try? await Task.sleep(for: stepDuration)
+                let factor = Float(steps - step) / Float(steps)
+                if isUsingHALForCurrentTrack {
+                    halPlayer.volume = startVol * factor
+                } else {
+                    player.volume = startVol * factor
+                }
+            }
+            self.lastAppliedMicroFadeMs = durationMs
+        }
+
+        if isUsingHALForCurrentTrack {
+            halPlayer.stopAndRelease()
+            clearHALState()
+        } else {
+            detachItemObservers()
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            player.volume = volume
+        }
+        isPlaying = false
+        isLoading = false
+        recordPlaybackSession()
+        NowPlayingController.shared.updatePlaybackState(isPlaying: false, currentTime: actualPlaybackTime)
+
+        // Audio Drain / AVDTP_SUSPEND settle so coreaudiod stops A2DP streaming before BT teardown
+        try? await Task.sleep(for: .milliseconds(400))
+    }
+
+    /// Transitions engine into Remote Controller mode (e.g. on reconnect Last Active Play Wins)
+    /// and releases any exclusive CoreAudio HAL / Hog Mode capture.
+    public func setRemoteControlled(_ remoteControlled: Bool) {
+        self.isRemoteControlled = remoteControlled
+        if remoteControlled {
+            cancelCrossfade(stopOutgoing: true)
+            loadTask?.cancel()
+            prefetchTask?.cancel()
+            handoffFadeTask?.cancel()
+            halPlayTask?.cancel()
+            halSettingsReloadTask?.cancel()
+            halPlayer.stopAndRelease()
+            clearHALState()
+            player.pause()
+            isPlaying = false
+            isLoading = false
+        } else {
+            remoteOutputInfo = nil
+            isVolumeBypassedForBitPerfect = false
+            remoteQueueWindowStart = 0
+        }
+    }
+
+    /// Updates observable UI state from a remote owner's `PlaybackStateSnapshot` without local playback.
+    public func applyRemoteSnapshot(
+        _ snapshot: PlaybackStateSnapshot,
+        interpolatedPositionSeconds: Double,
+        preserveSeekPosition: Bool = false
+    ) {
+        self.isRemoteControlled = true
+        self.isPlaying = snapshot.isPlaying
+        self.isLoading = snapshot.isBuffering
+        self.repeatMode = snapshot.repeatMode
+        self.isShuffleEnabled = snapshot.isShuffled
+        self.isSuppressingVolumeSideEffects = true
+        self.volume = max(0, min(1, snapshot.volume))
+        self.isSuppressingVolumeSideEffects = false
+        self.isVolumeBypassedForBitPerfect = snapshot.isVolumeFixed
+        self.remoteOutputInfo = snapshot.audioOutputInfo
+        self.isWaveMode = snapshot.rotorState?.isWaveActive ?? false
+        if let rotor = snapshot.rotorState {
+            self.activeWaveContext = rotor.context.toYMWaveContext()
+            self.activeWaveVibe = YMWaveVibePreset(rawValue: rotor.vibe) ?? .defaultWave
+        }
+        self.remoteTotalQueueCount = snapshot.totalQueueCount
+
+        if let window = snapshot.queueWindow {
+            self.queue = window.map { $0.toYMTrack() }
+            self.remoteQueueWindowStart = snapshot.queueWindowStart
+            self.queueVersion = snapshot.queueVersion
+        } else if let current = snapshot.currentTrack?.toYMTrack() {
+            if self.queue.isEmpty {
+                self.queue = [current]
+                self.remoteQueueWindowStart = snapshot.currentQueueIndex
+            }
+        }
+
+        if !self.queue.isEmpty {
+            let localIdx = snapshot.currentQueueIndex - self.remoteQueueWindowStart
+            if localIdx >= 0 && localIdx < self.queue.count {
+                self.currentIndex = localIdx
+            } else if let current = snapshot.currentTrack?.toYMTrack(),
+                      let matched = self.queue.firstIndex(where: { OfflineTrackID.clean($0.id) == OfflineTrackID.clean(current.id) }) {
+                self.currentIndex = matched
+            }
+        } else {
+            self.currentIndex = 0
+        }
+
+        self.currentTrack = snapshot.currentTrack?.toYMTrack()
+
+        let durationSeconds = Double(max(0, snapshot.durationMs)) / 1000.0
+        if !preserveSeekPosition {
+            self.progressTracker.update(currentTime: max(0, interpolatedPositionSeconds), duration: durationSeconds)
+        } else if durationSeconds > 0 {
+            self.progressTracker.duration = durationSeconds
+        }
+    }
+
+    /// Builds a protocol-compliant `PlaybackStateSnapshot` from the current local Mac playback state.
+    public func buildPlaybackSnapshot(
+        ownerId: String,
+        likedTrackIds: Set<String> = [],
+        rotorState: RotorSyncDTO? = nil,
+        includeQueueWindow: Bool = true
+    ) -> PlaybackStateSnapshot {
+        let slice = FlowSyncQueueWindow.slice(
+            queue: queue,
+            currentIndex: currentIndex,
+            includeWindow: includeQueueWindow,
+            likedTrackIds: likedTrackIds
+        )
+
+        let currentTrackDTO = currentTrack.map { track in
+            let cleanId = OfflineTrackID.clean(track.id)
+            let isLiked = likedTrackIds.contains(track.id) || likedTrackIds.contains(cleanId)
+            return SyncTrackDTO(
+                from: track,
+                hasLyrics: track.hasLyrics,
+                isLiked: isLiked
+            )
+        }
+
+        // Read live player/HAL clock directly so timestamps stay accurate even when the macOS window is in another Space.
+        let positionMs = Int64(max(0, livePlaybackTimeSeconds * 1000.0))
+        let durationMs = Int64(max(0, liveDurationSeconds * 1000.0))
+
+        let codecDisplay = currentStreamInfo?.displayCodec
+        let bitDepth: Int? = currentStreamInfo?.isLossless == true ? 24 : 16
+        let outputInfo = CoreAudioDeviceManager.shared.currentOutputInfo(
+            preferredUID: qualitySettings.audioOutputDeviceUID,
+            activeDeviceName: activeOutputDeviceName,
+            activeSampleRate: activeDeviceSampleRate,
+            codecDisplay: codecDisplay,
+            bitDepth: bitDepth,
+            isBitPerfect: isExclusiveHogActive
+        )
+
+        return PlaybackStateSnapshot(
+            activeOwnerId: ownerId,
+            isPlaying: isPlaying,
+            isBuffering: isLoading,
+            positionMs: positionMs,
+            durationMs: durationMs,
+            playbackRate: isPlaying ? 1.0 : 0.0,
+            volume: volume,
+            isVolumeFixed: isVolumeBypassedForBitPerfect,
+            repeatMode: repeatMode,
+            isShuffled: isShuffleEnabled,
+            lastPlayActionAtMs: lastPlayActionAtMs,
+            audioOutputInfo: outputInfo,
+            currentTrack: currentTrackDTO,
+            queueVersion: queueVersion,
+            currentQueueIndex: slice.currentQueueIndex,
+            totalQueueCount: slice.totalQueueCount,
+            queueWindowStart: slice.queueWindowStart,
+            queueWindow: slice.queueWindow,
+            rotorState: rotorState
+        )
+    }
+
+    private func startPlaybackWithMicroFadeIn(durationMs: Int) {
+        handoffFadeTask?.cancel()
+        let destinationVolume = self.volume
+        player.volume = 0
+        player.play()
+        lastAppliedMicroFadeMs = durationMs
+
+        handoffFadeTask = Task { @MainActor [weak self] in
+            let steps = 6
+            let stepDuration = Duration.milliseconds(max(10, durationMs / steps))
+            for step in 1...steps {
+                try? await Task.sleep(for: stepDuration)
+                guard let self, !Task.isCancelled, !self.isRemoteControlled else { return }
+                let fraction = Float(step) / Float(steps)
+                self.player.volume = destinationVolume * fraction
+            }
+            if let self, !Task.isCancelled, !self.isRemoteControlled {
+                self.player.volume = destinationVolume
+            }
         }
     }
 

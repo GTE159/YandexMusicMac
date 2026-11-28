@@ -8,6 +8,7 @@ public struct SettingsView: View {
     @UIState private var coordinator = NavigationCoordinator.shared
     @UIState private var windowState = WindowState.shared
     @UIState private var rotorStore = RotorDiagnosticsStore.shared
+    @UIState private var aiMetadataStore = TrackAIMetadataStore.shared
     private let networkClient = YMNetworkClient.shared
 
     @UIState private var isMemoryCompressed = false
@@ -365,12 +366,40 @@ public struct SettingsView: View {
                             }
                         }
                         .toggleStyle(.checkbox)
+
+                        Divider()
+                            .overlay(YMTheme.border)
+
+                        Toggle(isOn: Binding(
+                            get: { aiMetadataStore.isShowingAIBadges },
+                            set: { newValue in
+                                aiMetadataStore.isShowingAIBadges = newValue
+                                if newValue, let playingId = audioEngine.currentTrack?.id {
+                                    aiMetadataStore.ensureLoaded(trackId: playingId, priority: .high)
+                                }
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Помечать треки, созданные с помощью ИИ")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(YMTheme.fg)
+                                Text("Проверяет официальные метаданные Яндекс Музыки (/credits) и показывает бейдж «ИИ» / «ИИ?» в списках и плеере")
+                                    .font(.caption)
+                                    .foregroundStyle(YMTheme.fg40)
+                            }
+                        }
+                        .toggleStyle(.checkbox)
                     }
                 }
 
                 // Section 2.5: Bit-Perfect / Exclusive CoreAudio HAL Output
                 settingsCard(title: "Вывод звука и Hi-Res (CoreAudio HAL)") {
                     ExclusiveAudioSettingsCard()
+                }
+
+                // Section 2.6: FlowSync v1
+                settingsCard(title: "FlowSync — синхронизация с телефоном") {
+                    FlowSyncSettingsSection()
                 }
 
                 // Section 3: Memory & Cache Optimization Card
@@ -760,6 +789,7 @@ public struct SettingsView: View {
                 await networkClient.clearCache()
                 ImagePipeline.shared.clearCache()
                 YMBackdropBlurProcessor.shared.clearCache()
+                TrackAIMetadataStore.shared.clearCache()
                 isCacheCleared = true
                 try? await Task.sleep(nanoseconds: 3_500_000_000)
                 guard !Task.isCancelled else { return }
@@ -805,7 +835,7 @@ public struct SettingsView: View {
 
 // MARK: - Modern Theme-Aware Popup Menu
 
-private struct YMPopupMenu<T: Hashable>: View {
+struct YMPopupMenu<T: Hashable>: View {
     let selectedTitle: String
     let options: [(T, String)]
     let selection: Binding<T>

@@ -290,14 +290,39 @@ public struct SearchView: View {
         }
         .ymScreenBackground()
         .onAppear {
-            isSearchFieldFocused = true
+            if coordinator.path.isEmpty {
+                isSearchFieldFocused = true
+            }
+        }
+        .onChange(of: coordinator.path) { _, newPath in
+            if !newPath.isEmpty {
+                isSearchFieldFocused = false
+                resignSearchFieldResponderIfNeeded()
+            }
+        }
+        .onChange(of: coordinator.selectedSection) { _, newSection in
+            if newSection != .search {
+                isSearchFieldFocused = false
+                resignSearchFieldResponderIfNeeded()
+            }
         }
         .onDisappear {
+            isSearchFieldFocused = false
+            resignSearchFieldResponderIfNeeded()
             searchTask?.cancel()
             searchTask = nil
             loadMoreTask?.cancel()
             loadMoreTask = nil
         }
+    }
+
+    private func resignSearchFieldResponderIfNeeded() {
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow,
+              WindowState.shared.isValidAppWindow(window),
+              window.firstResponder is NSTextView || window.firstResponder is NSTextField else {
+            return
+        }
+        window.makeFirstResponder(window.contentView)
     }
 
     private func performSearch() {

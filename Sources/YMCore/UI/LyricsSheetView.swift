@@ -225,6 +225,14 @@ public struct LyricsSheetView: View {
                             .multilineTextAlignment(.center)
                             .lineLimit(2)
                             .frame(maxWidth: 280)
+                            .onAppear {
+                                TrackAIMetadataStore.shared.ensureLoaded(trackId: track.id, priority: .high)
+                            }
+                            .onChange(of: track.id) { _, newId in
+                                TrackAIMetadataStore.shared.ensureLoaded(trackId: newId, priority: .high)
+                            }
+
+                        YMTrackAIBadge(trackId: track.id, compact: false)
 
                         if !track.artists.isEmpty {
                             let prefixArtists = Array(track.artists.prefix(4))
@@ -312,10 +320,20 @@ public struct LyricsSheetView: View {
                     .shadow(color: YMTheme.shadowColor, radius: 6, x: 0, y: 3)
 
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(track.displayTitle)
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundStyle(YMTheme.fg)
-                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            Text(track.displayTitle)
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(YMTheme.fg)
+                                .lineLimit(1)
+
+                            YMTrackAIBadge(trackId: track.id)
+                        }
+                        .onAppear {
+                            TrackAIMetadataStore.shared.ensureLoaded(trackId: track.id, priority: .high)
+                        }
+                        .onChange(of: track.id) { _, newId in
+                            TrackAIMetadataStore.shared.ensureLoaded(trackId: newId, priority: .high)
+                        }
 
                         if !track.artists.isEmpty {
                             let prefixArtists = Array(track.artists.prefix(4))

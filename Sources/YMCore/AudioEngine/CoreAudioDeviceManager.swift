@@ -705,6 +705,123 @@ public final class CoreAudioDeviceManager {
         refreshDevices()
     }
 
+    public nonisolated static func canAcquireHogMode(for transport: AudioTransportKind) -> Bool {
+        transport.supportsExclusiveMode
+    }
+
+    public func currentOutputInfo(
+        preferredUID: String,
+        activeDeviceName: String?,
+        activeSampleRate: Double?,
+        codecDisplay: String?,
+        bitDepth: Int?,
+        isBitPerfect: Bool
+    ) -> AudioOutputInfoDTO {
+        if outputDevices.isEmpty {
+            refreshDevices()
+        }
+        let info = resolveDevice(preferredUID: preferredUID)
+            ?? outputDevices.first(where: { $0.isDefaultOutput })
+            ?? outputDevices.first
+        let name = activeDeviceName ?? info?.name ?? "Built-in Output"
+        let transportDTO = info.map { AudioTransportKindDTO(from: $0.transport) } ?? .builtIn
+        let hz = activeSampleRate ?? info?.nominalSampleRate
+        return AudioOutputInfoDTO(
+            deviceName: name,
+            transport: transportDTO,
+            codecDisplay: codecDisplay,
+            sampleRateHz: hz.map { Int($0.rounded()) },
+            bitDepth: bitDepth,
+            isBitPerfect: isBitPerfect
+        )
+    }
+
+    /// Switches macOS system default CoreAudio output device to the entry with matching UID or Bluetooth device name.
+    @discardableResult
+    public func setDefaultOutputDevice(uid: String? = nil, matchingBluetoothName btName: String? = nil) -> Bool {
+        refreshDevices()
+        let target: AudioOutputDeviceInfo?
+        if let uid, !uid.isEmpty {
+            target = outputDevices.first(where: { $0.uid == uid })
+        } else if let btName, !btName.isEmpty {
+            target = outputDevices.first(where: {
+                $0.transport == .bluetooth && (
+                    $0.name.caseInsensitiveCompare(btName) == .orderedSame ||
+                    $0.name.localizedCaseInsensitiveContains(btName) ||
+                    btName.localizedCaseInsensitiveContains($0.name)
+                )
+            }) ?? outputDevices.first(where: { $0.transport == .bluetooth })
+        } else {
+            target = nil
+        }
+        guard let dev = target else { return false }
+        var devID = dev.id
+        let size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectSetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            size,
+            &devID
+        )
+        if status == noErr {
+            restoreNonBluetoothInputIfNeeded()
+            refreshDevices()
+            onDefaultOutputDeviceChanged?()
+            return true
+        }
+        return false
+    }
+
+    /// Prevents macOS from accidentally switching Default Input to a Bluetooth headset (which drops
+    /// A2DP stereo into 16 kHz mono HFP/SCO) when a Bluetooth audio output is selected.
+    private func restoreNonBluetoothInputIfNeeded() {
+        var inputID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let getStatus = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            &size,
+            &inputID
+        )
+        guard getStatus == noErr, inputID != kAudioObjectUnknown else { return }
+
+        let inputTransport = Self.readTransportKind(deviceID: inputID)
+        guard inputTransport == .bluetooth else { return }
+
+        let allIDs = Self.readAllAudioDeviceIDs()
+        let fallbackInput = allIDs.first { id in
+            guard Self.isDeviceAlive(id),
+                  Self.readInputChannelCount(deviceID: id) > 0 else {
+                return false
+            }
+            let t = Self.readTransportKind(deviceID: id)
+            return t != .bluetooth && t != .airPlay
+        }
+        guard var safeInput = fallbackInput else { return }
+        _ = AudioObjectSetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            size,
+            &safeInput
+        )
+    }
+
     // MARK: - CoreAudio Property Helpers
 
     private nonisolated static func isDeviceAlive(_ deviceID: AudioDeviceID) -> Bool {
@@ -753,6 +870,51 @@ public final class CoreAudioDeviceManager {
             return []
         }
         return ids.filter { $0 != kAudioObjectUnknown }
+    }
+
+    private nonisolated static func readTransportKind(deviceID: AudioDeviceID) -> AudioTransportKind {
+        let raw = readUInt32Property(
+            objectID: deviceID,
+            selector: kAudioDevicePropertyTransportType,
+            scope: kAudioObjectPropertyScopeGlobal
+        ) ?? 0
+        switch raw {
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE:
+            return .bluetooth
+        case kAudioDeviceTransportTypeAirPlay:
+            return .airPlay
+        case kAudioDeviceTransportTypeUSB:
+            return .usb
+        case kAudioDeviceTransportTypeBuiltIn:
+            return .builtIn
+        default:
+            return .other
+        }
+    }
+
+    private nonisolated static func readInputChannelCount(deviceID: AudioDeviceID) -> Int {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &size) == noErr,
+              size >= UInt32(MemoryLayout<AudioBufferList>.size) else {
+            return 0
+        }
+        let rawPtr = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(size),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { rawPtr.deallocate() }
+
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, rawPtr) == noErr else {
+            return 0
+        }
+        let ablPtr = rawPtr.assumingMemoryBound(to: AudioBufferList.self)
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        return buffers.reduce(0) { $0 + Int($1.mNumberChannels) }
     }
 
     private nonisolated static func readOutputChannelCount(deviceID: AudioDeviceID) -> Int {

@@ -27,6 +27,12 @@ public actor RotorService {
     private var activeExcludedTrackIds: Set<String> = []
     private var manualLikedTrackSeeds: [String] = []
 
+    // FlowSync v1 Single Active Owner enforcement
+    public private(set) var isRemoteControlled: Bool = false
+    public private(set) var suppressedTelemetryCount: Int = 0
+    public private(set) var suppressedBatchFetchCount: Int = 0
+    private var telemetryGeneration: UInt64 = 0
+
     public private(set) var diagnostics: YMRotorDiagnostics = YMRotorDiagnostics()
     public var preferredAPIMode: YMRotorAPIMode {
         didSet {
@@ -95,6 +101,53 @@ public actor RotorService {
 
     public func setBatchId(_ batchId: String?) {
         self.currentBatchId = batchId
+    }
+
+    public func setRemoteControlled(_ remoteControlled: Bool) {
+        self.isRemoteControlled = remoteControlled
+        if remoteControlled {
+            telemetryGeneration &+= 1
+        }
+    }
+
+    public func exportSyncDTO(
+        isWaveActive: Bool,
+        vibe: String? = nil,
+        excludedTrackIds: [String]? = nil,
+        activeSavedWaveId: String? = nil
+    ) -> RotorSyncDTO {
+        RotorSyncDTO(
+            isWaveActive: isWaveActive,
+            protocolMode: RotorProtocolModeDTO(from: preferredAPIMode),
+            sessionId: currentSessionId,
+            batchId: currentBatchId,
+            context: WaveContextDTO(from: activeContext),
+            vibe: vibe ?? activeVibe.rawValue,
+            activeSavedWaveId: activeSavedWaveId,
+            excludedTrackIds: excludedTrackIds ?? Array(activeExcludedTrackIds.sorted()),
+            recentSeenTrackIds: Array(recentQueueIdentifiers.suffix(FlowSyncConstants.maxRecentSeenTrackIds))
+        )
+    }
+
+    public func applySyncDTO(_ dto: RotorSyncDTO) {
+        self.preferredAPIMode = dto.protocolMode.toRotorAPIMode()
+        self.currentSessionId = dto.sessionId
+        self.currentBatchId = dto.batchId
+        self.activeContext = dto.context.toYMWaveContext()
+        self.activeVibe = YMWaveVibePreset(rawValue: dto.vibe) ?? .defaultWave
+        self.activeExcludedTrackIds = Set(dto.excludedTrackIds.map { $0.components(separatedBy: ":").first ?? $0 })
+
+        for identifier in dto.recentSeenTrackIds {
+            let cleanId = identifier.components(separatedBy: ":").first ?? identifier
+            seenTrackIds.insert(cleanId)
+            seenTrackIds.insert(identifier)
+            if !recentQueueIdentifiers.contains(identifier) {
+                recentQueueIdentifiers.append(identifier)
+            }
+        }
+        if recentQueueIdentifiers.count > FlowSyncConstants.maxRecentSeenTrackIds {
+            recentQueueIdentifiers.removeFirst(recentQueueIdentifiers.count - FlowSyncConstants.maxRecentSeenTrackIds)
+        }
     }
 
     public func resetSession() {
@@ -452,6 +505,10 @@ public actor RotorService {
     /// Fetches next batch of tracks using v2 if radioSessionId is present and v2 is active, otherwise v1.
     /// Passes queue identifiers and handles transparent session recreation upon unknown-session or terminated.
     public func fetchNextBatch(lastTrackId: String, queueHistory: [String] = []) async throws -> [YMTrack] {
+        guard !isRemoteControlled else {
+            suppressedBatchFetchCount += 1
+            return []
+        }
         let gen = sessionGeneration
         var queueList: [String] = []
         if !queueHistory.isEmpty {
@@ -866,6 +923,10 @@ public actor RotorService {
         trackId: String? = nil,
         totalPlayedSeconds: Double? = nil
     ) async throws {
+        guard !isRemoteControlled else {
+            suppressedTelemetryCount += 1
+            return
+        }
         let fromValue = activeContext.idForFrom
             ?? "mobile-home-rup_main-\(activeContext.seeds.first?.replacingOccurrences(of: ":", with: "-") ?? "user-onyourwave")-default"
         let validSeconds: Double? = (totalPlayedSeconds != nil && totalPlayedSeconds! > 0) ? totalPlayedSeconds : nil

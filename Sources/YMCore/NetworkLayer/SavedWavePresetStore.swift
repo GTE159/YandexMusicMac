@@ -9,22 +9,26 @@ public final class SavedWavePresetStore {
     public static let shared = SavedWavePresetStore()
 
     public private(set) var presets: [SavedWavePreset] = []
+    @ObservationIgnored public var onPresetsMutated: (@MainActor () -> Void)?
 
     @ObservationIgnored private let storageURL: URL
+    @ObservationIgnored private let tombstonesURL: URL
     @ObservationIgnored private var allBuckets: [String: [SavedWavePreset]] = [:]
+    @ObservationIgnored private var allTombstones: [String: [String: Int64]] = [:]
     @ObservationIgnored private var hasLoadedFromDisk: Bool = false
     @ObservationIgnored private var loadedUid: String? = nil
 
     public init(storageURL: URL? = nil) {
         if let storageURL {
             self.storageURL = storageURL
+            self.tombstonesURL = storageURL.deletingPathExtension().appendingPathExtension("tombstones.json")
         } else {
             let fm = FileManager.default
             let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-            self.storageURL = appSupport
-                .appendingPathComponent("YandexMusicMac", isDirectory: true)
-                .appendingPathComponent("saved_waves.json", isDirectory: false)
+            let dir = appSupport.appendingPathComponent("YandexMusicMac", isDirectory: true)
+            self.storageURL = dir.appendingPathComponent("saved_waves.json", isDirectory: false)
+            self.tombstonesURL = dir.appendingPathComponent("saved_waves_tombstones.json", isDirectory: false)
         }
     }
 
@@ -94,9 +98,11 @@ public final class SavedWavePresetStore {
         bucket.insert(created, at: 0)
         bucket.sort { $0.updatedAt > $1.updatedAt }
         allBuckets[uid] = bucket
+        allTombstones[uid]?.removeValue(forKey: created.id.uuidString.uppercased())
         loadedUid = uid
         syncPresetsForCurrentUid()
         persistToDisk()
+        onPresetsMutated?()
 
         return created
     }
@@ -138,10 +144,12 @@ public final class SavedWavePresetStore {
         bucket[index] = updated
         bucket.sort { $0.updatedAt > $1.updatedAt }
         allBuckets[uid] = bucket
+        allTombstones[uid]?.removeValue(forKey: updated.id.uuidString.uppercased())
         if loadedUid == uid {
             syncPresetsForCurrentUid()
         }
         persistToDisk()
+        onPresetsMutated?()
         return updated
     }
 
@@ -161,6 +169,7 @@ public final class SavedWavePresetStore {
         updated.name = trimmed.isEmpty ? existing.name : trimmed
         updated.icon = icon
         updated.accentHex = accentHex
+        updated.updatedAt = Date()
 
         var bucket = allBuckets[uid] ?? []
         bucket[index] = updated
@@ -169,6 +178,7 @@ public final class SavedWavePresetStore {
             syncPresetsForCurrentUid()
         }
         persistToDisk()
+        onPresetsMutated?()
     }
 
     public func deletePreset(id: UUID) {
@@ -183,10 +193,94 @@ public final class SavedWavePresetStore {
         } else {
             allBuckets[uid] = bucket
         }
+        var tombs = allTombstones[uid] ?? [:]
+        tombs[id.uuidString.uppercased()] = Int64(Date().timeIntervalSince1970 * 1000)
+        allTombstones[uid] = tombs
         if loadedUid == uid {
             syncPresetsForCurrentUid()
         }
         persistToDisk()
+        onPresetsMutated?()
+    }
+
+    // MARK: - FlowSync LWW Export & Merge
+
+    public func exportSyncPayload(ownerUid: String? = nil) -> SavedWavesSyncPayload {
+        let targetUid = ownerUid ?? loadedUid ?? currentOwnerUid()
+        guard let uid = targetUid, !uid.isEmpty else {
+            return SavedWavesSyncPayload(presets: [], deletedPresets: [])
+        }
+        loadIfNeeded(for: uid)
+        let bucket = allBuckets[uid] ?? []
+        let tombs = (allTombstones[uid] ?? [:]).map { SavedWaveTombstoneDTO(id: $0.key, deletedAtMs: $0.value) }
+        return SavedWavesSyncPayload(
+            presets: bucket.map(SavedWavePresetDTO.init(from:)),
+            deletedPresets: tombs
+        )
+    }
+
+    @discardableResult
+    public func mergeRemoteSync(_ payload: SavedWavesSyncPayload, ownerUid: String? = nil) -> Bool {
+        let targetUid = ownerUid ?? loadedUid ?? currentOwnerUid()
+        guard let uid = targetUid, !uid.isEmpty else { return false }
+        loadIfNeeded(for: uid)
+
+        var bucket = allBuckets[uid] ?? []
+        var tombs = allTombstones[uid] ?? [:]
+        var changed = false
+
+        // Apply remote tombstones
+        for tomb in payload.deletedPresets {
+            let key = tomb.id.uppercased()
+            let existingTomb = tombs[key] ?? 0
+            if tomb.deletedAtMs > existingTomb {
+                tombs[key] = tomb.deletedAtMs
+            }
+            if let idx = bucket.firstIndex(where: { $0.id.uuidString.uppercased() == key }) {
+                let localUpdatedMs = Int64(bucket[idx].updatedAt.timeIntervalSince1970 * 1000)
+                if tomb.deletedAtMs >= localUpdatedMs {
+                    bucket.remove(at: idx)
+                    changed = true
+                }
+            }
+        }
+
+        // Apply remote presets using LWW updatedAtMs
+        for dto in payload.presets where dto.ownerUid == uid {
+            guard let remotePreset = dto.toDomain() else { continue }
+            let key = dto.id.uppercased()
+            let tombMs = tombs[key] ?? 0
+            if tombMs >= dto.updatedAtMs {
+                continue
+            }
+            if let idx = bucket.firstIndex(where: { $0.id.uuidString.uppercased() == key }) {
+                let localUpdatedMs = Int64(bucket[idx].updatedAt.timeIntervalSince1970 * 1000)
+                if dto.updatedAtMs > localUpdatedMs {
+                    bucket[idx] = remotePreset
+                    changed = true
+                }
+            } else {
+                bucket.append(remotePreset)
+                changed = true
+            }
+        }
+
+        if changed {
+            bucket.sort { $0.updatedAt > $1.updatedAt }
+            if bucket.count > 24 {
+                bucket = Array(bucket.prefix(24))
+            }
+            allBuckets[uid] = bucket.isEmpty ? nil : bucket
+            allTombstones[uid] = tombs.isEmpty ? nil : tombs
+            if loadedUid == uid {
+                syncPresetsForCurrentUid()
+            }
+            persistToDisk()
+        } else if allTombstones[uid] != tombs {
+            allTombstones[uid] = tombs.isEmpty ? nil : tombs
+            persistToDisk()
+        }
+        return changed
     }
 
     public func preset(withId id: UUID) -> SavedWavePreset? {
@@ -245,16 +339,23 @@ public final class SavedWavePresetStore {
 
         do {
             let data = try Data(contentsOf: storageURL)
-            guard !data.isEmpty else {
+            if !data.isEmpty {
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                allBuckets = try decoder.decode([String: [SavedWavePreset]].self, from: data)
+            } else {
                 allBuckets = [:]
-                return
             }
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            allBuckets = try decoder.decode([String: [SavedWavePreset]].self, from: data)
         } catch {
             print("[SavedWavePresetStore] Failed to load saved waves (resetting): \(error.localizedDescription)")
             allBuckets = [:]
+        }
+
+        if fm.fileExists(atPath: tombstonesURL.path),
+           let tombData = try? Data(contentsOf: tombstonesURL),
+           !tombData.isEmpty,
+           let decoded = try? JSONDecoder().decode([String: [String: Int64]].self, from: tombData) {
+            allTombstones = decoded
         }
     }
 
@@ -265,31 +366,39 @@ public final class SavedWavePresetStore {
                 if fm.fileExists(atPath: storageURL.path) {
                     try fm.removeItem(at: storageURL)
                 }
-                return
-            }
-
-            let parentDir = storageURL.deletingLastPathComponent()
-            if !fm.fileExists(atPath: parentDir.path) {
-                try fm.createDirectory(
-                    at: parentDir,
-                    withIntermediateDirectories: true,
-                    attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
-                )
             } else {
-                try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o700))], ofItemAtPath: parentDir.path)
+                let parentDir = storageURL.deletingLastPathComponent()
+                if !fm.fileExists(atPath: parentDir.path) {
+                    try fm.createDirectory(
+                        at: parentDir,
+                        withIntermediateDirectories: true,
+                        attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
+                    )
+                } else {
+                    try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o700))], ofItemAtPath: parentDir.path)
+                }
+
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let data = try encoder.encode(allBuckets)
+                try data.write(to: storageURL, options: .atomic)
+                try fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: storageURL.path)
+
+                var resourceValues = URLResourceValues()
+                resourceValues.isExcludedFromBackup = true
+                var mutableURL = storageURL
+                try? mutableURL.setResourceValues(resourceValues)
             }
 
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(allBuckets)
-            try data.write(to: storageURL, options: .atomic)
-            try fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: storageURL.path)
-
-            var resourceValues = URLResourceValues()
-            resourceValues.isExcludedFromBackup = true
-            var mutableURL = storageURL
-            try? mutableURL.setResourceValues(resourceValues)
+            if allTombstones.isEmpty {
+                if fm.fileExists(atPath: tombstonesURL.path) {
+                    try? fm.removeItem(at: tombstonesURL)
+                }
+            } else if let tombData = try? JSONEncoder().encode(allTombstones) {
+                try tombData.write(to: tombstonesURL, options: .atomic)
+                try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: tombstonesURL.path)
+            }
         } catch {
             print("[SavedWavePresetStore] Failed to persist saved waves: \(error.localizedDescription)")
         }

@@ -367,6 +367,9 @@ public final class AuthService {
             self.isAuthenticated = true
             self.isAuthenticating = false
             AudioPlayerEngine.shared.checkSubscriptionEligibility()
+            Task {
+                await FlowSyncCoordinator.shared.startIfEnabled(ownerUid: status.userId)
+            }
         } catch {
             guard !Task.isCancelled, self.sessionGeneration == generation else { return }
 
@@ -422,6 +425,9 @@ public final class AuthService {
             }
 
             AudioPlayerEngine.shared.checkSubscriptionEligibility()
+            Task {
+                await FlowSyncCoordinator.shared.startIfEnabled(ownerUid: status.userId)
+            }
         } catch let apiError as YMAPIError {
             guard !Task.isCancelled, self.sessionGeneration == expectedGeneration else { return }
             if case .unauthorized = apiError {
@@ -458,6 +464,9 @@ public final class AuthService {
         self.cachedEntitlement = nil
 
         try? keychain.clearAll()
+        Task {
+            await FlowSyncCoordinator.shared.updateAuthContext(ownerUid: nil)
+        }
 
         signOutTask = Task { [weak self, networkClient] in
             await OfflineStorageStore.shared.clearEntitlement()

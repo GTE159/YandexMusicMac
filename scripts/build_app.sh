@@ -7,7 +7,7 @@ cd "${PROJECT_ROOT}"
 
 TARGET_ARCH="${1:-universal}"
 OUTPUT_DIR="${2:-}"
-APP_VERSION="${APP_VERSION:-2.3}"
+APP_VERSION="${APP_VERSION:-3.0}"
 if [ -n "$OUTPUT_DIR" ]; then
     mkdir -p "$OUTPUT_DIR"
     APP_NAME="${OUTPUT_DIR%/}/flow~.app"
@@ -113,6 +113,15 @@ cat << EOF > "$CONTENTS/Info.plist"
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Необходимо для автоматического переключения Bluetooth-наушников при передаче музыки между Mac и телефоном.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Необходимо для обнаружения вашего телефона в локальной сети Wi-Fi и синхронизации воспроизведения FlowSync.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_flowsync._tcp</string>
+        <string>_flowsync._tcp.</string>
+    </array>
 </dict>
 </plist>
 EOF
