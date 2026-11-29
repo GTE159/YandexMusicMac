@@ -1730,4 +1730,116 @@ struct FlowSyncPhase2Tests {
         let decodedCommit = try decoder.decode(HandoffCommitPayload.self, from: commitData)
         #expect(decodedCommit.bluetoothReleased == false)
     }
+
+    @Test("Queue edit commands encode cleanly and reconnect resets revisionGuard while speaker fallback avoids BT abort")
+    @MainActor
+    func testReconnectRevisionResetRemoteSnapshotAndSpeakerFallback() async throws {
+        // 1. Protocol serialization for removeQueueIndex, moveQueueItem, and 4003 timeout code
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        #expect(FlowSyncConstants.closeCodeAuthTimeout == 4003)
+
+        let moveCmd = CommandPayload.moveQueueItem(from: 2, to: 5)
+        let moveEnv = FlowSyncEnvelope(senderId: "and-1", stateRevision: 1, payload: .command(moveCmd))
+        let decodedMove = try decoder.decode(FlowSyncEnvelope.self, from: encoder.encode(moveEnv))
+        if case .command(let cmd) = decodedMove.payload {
+            #expect(cmd.action == .moveQueueItem)
+            #expect(cmd.fromIndex == 2)
+            #expect(cmd.toIndex == 5)
+        } else {
+            Issue.record("Expected moveQueueItem command")
+        }
+
+        let rmCmd = CommandPayload.removeQueueIndex(3)
+        let rmEnv = FlowSyncEnvelope(senderId: "and-1", stateRevision: 2, payload: .command(rmCmd))
+        let decodedRm = try decoder.decode(FlowSyncEnvelope.self, from: encoder.encode(rmEnv))
+        if case .command(let cmd) = decodedRm.payload {
+            #expect(cmd.action == .removeQueueIndex)
+            #expect(cmd.index == 3)
+        } else {
+            Issue.record("Expected removeQueueIndex command")
+        }
+
+        // 2. Reconnect revision reset + remote snapshot non-claiming + BT unavailable fallback
+        let btBackend = MockBluetoothBackend(canTogglePower: false, powerOn: false)
+        let harness = await makeHarness(btBackend: btBackend)
+        defer { harness.audioEngine.cleanup() }
+
+        let peerId = "and-peer-reset"
+        await harness.transport.emit(.peerConnected(peerId: peerId, peerName: "Pixel 9", capabilities: nil))
+        try await Task.sleep(for: .milliseconds(20))
+
+        // High revision state_sync from peer moves Mac to Remote Controller mode
+        let snapRev10 = PlaybackStateSnapshot(
+            activeOwnerId: peerId,
+            isPlaying: true,
+            positionMs: 12_000,
+            durationMs: 180_000,
+            playbackRate: 1.0,
+            volume: 0.75,
+            lastPlayActionAtMs: 5000,
+            currentTrack: SyncTrackDTO(id: "5001", title: "Track A", durationMs: 180_000)
+        )
+        await harness.transport.emit(.messageReceived(peerId: peerId, envelope: FlowSyncEnvelope(
+            senderId: peerId,
+            stateRevision: 10,
+            payload: .stateSync(snapRev10)
+        )))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(harness.coordinator.isRemoteControlled == true)
+
+        // While remote-controlled, Mac snapshot must not claim local playback
+        let remoteModeSnap = await harness.coordinator.buildCurrentSnapshot(includeQueueWindow: false)
+        #expect(remoteModeSnap.isPlaying == false)
+        #expect(remoteModeSnap.currentTrack == nil)
+
+        // Peer reconnects with reset stateRevision = 1 -> Mac must accept it
+        await harness.transport.emit(.peerConnected(peerId: peerId, peerName: "Pixel 9", capabilities: nil))
+        try await Task.sleep(for: .milliseconds(20))
+        let snapRev1 = PlaybackStateSnapshot(
+            activeOwnerId: peerId,
+            isPlaying: true,
+            positionMs: 3_000,
+            durationMs: 190_000,
+            playbackRate: 1.0,
+            volume: 0.65,
+            lastPlayActionAtMs: 6000,
+            currentTrack: SyncTrackDTO(id: "5002", title: "Track B", durationMs: 190_000)
+        )
+        await harness.transport.emit(.messageReceived(peerId: peerId, envelope: FlowSyncEnvelope(
+            senderId: peerId,
+            stateRevision: 1,
+            payload: .stateSync(snapRev1)
+        )))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(harness.audioEngine.currentTrack?.id == "5002")
+
+        // Push handoff to Mac when Mac Bluetooth is OFF & cannot toggle -> falls back to speakers (ready, not abort)
+        let pushPrepare = HandoffPreparePayload(
+            targetOwnerId: harness.coordinator.localDeviceId,
+            snapshot: snapRev1,
+            transferHeadphones: true,
+            headphoneMode: .singlePointAuto,
+            headphoneMac: Self.testHeadphones.address,
+            headphoneName: Self.testHeadphones.name,
+            timeoutMs: 1500
+        )
+        await harness.transport.emit(.messageReceived(peerId: peerId, envelope: FlowSyncEnvelope(
+            senderId: peerId,
+            stateRevision: 2,
+            payload: .handoffPrepare(pushPrepare)
+        )))
+        try await Task.sleep(for: .milliseconds(80))
+
+        let sentEnvelopes = await harness.transport.sentEnvelopes
+        let sentReady = sentEnvelopes.contains { item in
+            if case .handoffReady(let ready) = item.envelope.payload {
+                return ready.ready
+            }
+            return false
+        }
+        #expect(sentReady == true)
+
+        await cleanupHarness(keychain: harness.keychain, suite: harness.defaultsSuite, coordinator: harness.coordinator, audioEngine: harness.audioEngine)
+    }
 }

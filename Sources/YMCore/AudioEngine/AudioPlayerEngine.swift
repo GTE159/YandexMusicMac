@@ -507,10 +507,57 @@ public final class AudioPlayerEngine {
             if !isWaveMode && isShuffleEnabled {
                 self.unshuffledQueue.append(track)
             }
-            syncNowPlayingQueue()
+        syncNowPlayingQueue()
         } else {
             appendToQueue([track])
         }
+    }
+
+    public func removeFromQueue(at index: Int) {
+        if isRemoteControlled {
+            guard index >= 0 && index < queue.count else { return }
+            onRemoteCommand?(.removeQueueIndex(remoteQueueWindowStart + index))
+            return
+        }
+        guard index >= 0 && index < queue.count && index != currentIndex else { return }
+        queue.remove(at: index)
+        if index < currentIndex {
+            currentIndex = max(0, currentIndex - 1)
+        }
+        if index == currentIndex + 1 {
+            hasPrefetchedNextTrack = false
+            nextPreloadedStream = nil
+        }
+        queueVersion &+= 1
+        syncNowPlayingQueue()
+        onLocalStateChanged?()
+    }
+
+    public func moveQueueItem(from fromIndex: Int, to toIndex: Int) {
+        if isRemoteControlled {
+            guard fromIndex >= 0 && fromIndex < queue.count,
+                  toIndex >= 0 && toIndex < queue.count,
+                  fromIndex != toIndex else { return }
+            onRemoteCommand?(.moveQueueItem(from: remoteQueueWindowStart + fromIndex, to: remoteQueueWindowStart + toIndex))
+            return
+        }
+        guard fromIndex >= 0 && fromIndex < queue.count,
+              toIndex >= 0 && toIndex < queue.count,
+              fromIndex != toIndex else { return }
+        let item = queue.remove(at: fromIndex)
+        queue.insert(item, at: toIndex)
+        if currentIndex == fromIndex {
+            currentIndex = toIndex
+        } else if fromIndex < currentIndex && toIndex >= currentIndex {
+            currentIndex -= 1
+        } else if fromIndex > currentIndex && toIndex <= currentIndex {
+            currentIndex += 1
+        }
+        hasPrefetchedNextTrack = false
+        nextPreloadedStream = nil
+        queueVersion &+= 1
+        syncNowPlayingQueue()
+        onLocalStateChanged?()
     }
 
     /// Injects user-selected tracks straight into the currently active wave right after any previously
@@ -1366,6 +1413,9 @@ public final class AudioPlayerEngine {
             if isWaveMode {
                 onWaveTrackOutcome?(track, .started)
             }
+            if !isRemoteControlled {
+                onLocalStateChanged?()
+            }
         } else {
             NowPlayingController.shared.updatePlaybackPosition(currentTime: seekSeconds, isPlaying: autoPlay)
         }
@@ -1820,6 +1870,9 @@ public final class AudioPlayerEngine {
         progressTracker.reset()
 
         loadAndPlay(track: nextTrack, seekTo: nil, autoPlay: true, isInitialTrackStart: true)
+        if !isRemoteControlled {
+            onLocalStateChanged?()
+        }
 
         if isWaveMode && queue.count - currentIndex <= 2 {
             onQueueNeedsMoreTracks?()
@@ -2587,18 +2640,18 @@ public final class AudioPlayerEngine {
 
         return PlaybackStateSnapshot(
             activeOwnerId: ownerId,
-            isPlaying: isPlaying,
-            isBuffering: isLoading,
+            isPlaying: isRemoteControlled ? false : isPlaying,
+            isBuffering: isRemoteControlled ? false : isLoading,
             positionMs: positionMs,
             durationMs: durationMs,
-            playbackRate: isPlaying ? 1.0 : 0.0,
+            playbackRate: (!isRemoteControlled && isPlaying) ? 1.0 : 0.0,
             volume: volume,
             isVolumeFixed: isVolumeBypassedForBitPerfect,
             repeatMode: repeatMode,
             isShuffled: isShuffleEnabled,
-            lastPlayActionAtMs: lastPlayActionAtMs,
+            lastPlayActionAtMs: isRemoteControlled ? nil : lastPlayActionAtMs,
             audioOutputInfo: outputInfo,
-            currentTrack: currentTrackDTO,
+            currentTrack: isRemoteControlled ? nil : currentTrackDTO,
             queueVersion: queueVersion,
             currentQueueIndex: slice.currentQueueIndex,
             totalQueueCount: slice.totalQueueCount,

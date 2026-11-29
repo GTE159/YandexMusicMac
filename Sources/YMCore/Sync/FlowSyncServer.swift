@@ -47,7 +47,7 @@ public actor FlowSyncServer: FlowSyncTransport {
         port: UInt16 = 0,
         advertiseBonjour: Bool = true,
         pingIntervalSeconds: TimeInterval = 15,
-        authTimeoutSeconds: TimeInterval = 10,
+        authTimeoutSeconds: TimeInterval = 15,
         capabilities: FlowSyncCapabilities = FlowSyncCapabilities(
             supportsBtHandoff: true,
             canToggleBluetoothPower: true,
@@ -326,13 +326,7 @@ public actor FlowSyncServer: FlowSyncTransport {
     private func acceptConnection(_ connection: NWConnection) {
         let connId = UUID()
         let nonce = FlowSyncSecurity.generateNonce()
-        var ctx = ConnectionContext(id: connId, connection: connection, nonce: nonce)
-
-        ctx.authTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(self?.authTimeoutSeconds ?? 10))
-            guard !Task.isCancelled else { return }
-            await self?.handleAuthTimeout(connectionId: connId)
-        }
+        let ctx = ConnectionContext(id: connId, connection: connection, nonce: nonce)
         connections[connId] = ctx
 
         connection.stateUpdateHandler = { [weak self] state in
@@ -346,7 +340,7 @@ public actor FlowSyncServer: FlowSyncTransport {
     private func handleConnectionState(id: UUID, state: NWConnection.State) async {
         switch state {
         case .ready:
-            guard let ctx = connections[id] else { return }
+            guard var ctx = connections[id] else { return }
             receiveNextMessage(connectionId: id, connection: ctx.connection)
             let deviceId = await resolveDeviceId()
             let challenge = FlowSyncEnvelope(
@@ -356,6 +350,15 @@ public actor FlowSyncServer: FlowSyncTransport {
             )
             if let data = try? encodeEnvelope(challenge) {
                 sendFrame(data, on: ctx.connection)
+            }
+            if ctx.authTimeoutTask == nil {
+                let timeoutSeconds = authTimeoutSeconds
+                ctx.authTimeoutTask = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(timeoutSeconds))
+                    guard !Task.isCancelled else { return }
+                    await self?.handleAuthTimeout(connectionId: id)
+                }
+                connections[id] = ctx
             }
         case .failed(let error):
             cleanupConnection(id: id, reason: error.localizedDescription)
@@ -368,8 +371,7 @@ public actor FlowSyncServer: FlowSyncTransport {
 
     private func handleAuthTimeout(connectionId: UUID) async {
         guard let ctx = connections[connectionId], !ctx.isAuthenticated else { return }
-        continuation.yield(.authenticationRejected(code: FlowSyncConstants.closeCodeUnauthorized, reason: "AUTH_TIMEOUT"))
-        await closeConnection(id: connectionId, code: FlowSyncConstants.closeCodeUnauthorized, reason: "AUTH_TIMEOUT")
+        await closeConnection(id: connectionId, code: FlowSyncConstants.closeCodeAuthTimeout, reason: "AUTH_TIMEOUT")
     }
 
     private nonisolated func receiveNextMessage(connectionId: UUID, connection: NWConnection) {

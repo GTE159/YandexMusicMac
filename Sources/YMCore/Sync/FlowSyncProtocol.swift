@@ -13,6 +13,7 @@ public enum FlowSyncConstants {
     public static let maxRecentSeenTrackIds: Int = 100
     public static let closeCodeUnauthorized: UInt16 = 4001
     public static let closeCodeAccountMismatch: UInt16 = 4002
+    public static let closeCodeAuthTimeout: UInt16 = 4003
 }
 
 // MARK: - Message Envelope & Types
@@ -753,6 +754,8 @@ public enum FlowSyncCommandAction: String, Codable, Sendable, CaseIterable {
     case setRepeat
     case toggleShuffle
     case playQueueIndex
+    case removeQueueIndex
+    case moveQueueItem
     case playTrackContext
     case startWave
     case changeWaveVibe
@@ -768,6 +771,8 @@ public struct CommandPayload: Codable, Sendable, Equatable {
     public let delta: Float?
     public let repeatMode: FlowSyncRepeatMode?
     public let index: Int?
+    public let fromIndex: Int?
+    public let toIndex: Int?
     public let tracks: [SyncTrackDTO]?
     public let startIndex: Int?
     public let sourceTitle: String?
@@ -789,6 +794,8 @@ public struct CommandPayload: Codable, Sendable, Equatable {
         delta: Float? = nil,
         repeatMode: FlowSyncRepeatMode? = nil,
         index: Int? = nil,
+        fromIndex: Int? = nil,
+        toIndex: Int? = nil,
         tracks: [SyncTrackDTO]? = nil,
         startIndex: Int? = nil,
         sourceTitle: String? = nil,
@@ -809,6 +816,8 @@ public struct CommandPayload: Codable, Sendable, Equatable {
         self.delta = delta
         self.repeatMode = repeatMode
         self.index = index
+        self.fromIndex = fromIndex
+        self.toIndex = toIndex
         self.tracks = tracks
         self.startIndex = startIndex
         self.sourceTitle = sourceTitle
@@ -844,6 +853,12 @@ public struct CommandPayload: Codable, Sendable, Equatable {
     public static func toggleShuffle() -> CommandPayload { CommandPayload(action: .toggleShuffle) }
     public static func playQueueIndex(_ index: Int) -> CommandPayload {
         CommandPayload(action: .playQueueIndex, index: index)
+    }
+    public static func removeQueueIndex(_ index: Int) -> CommandPayload {
+        CommandPayload(action: .removeQueueIndex, index: index)
+    }
+    public static func moveQueueItem(from fromIndex: Int, to toIndex: Int) -> CommandPayload {
+        CommandPayload(action: .moveQueueItem, fromIndex: fromIndex, toIndex: toIndex)
     }
     public static func playTrackContext(tracks: [SyncTrackDTO], startIndex: Int, sourceTitle: String? = nil) -> CommandPayload {
         CommandPayload(action: .playTrackContext, tracks: tracks, startIndex: startIndex, sourceTitle: sourceTitle)

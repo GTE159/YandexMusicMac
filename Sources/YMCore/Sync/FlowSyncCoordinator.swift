@@ -178,6 +178,8 @@ public final class FlowSyncCoordinator {
 
     private var revisionGuard = FlowSyncRevisionGuard()
     private var lastPublishedQueueVersion: Int64 = -1
+    private var lastPublishedQueueWindowRange: ClosedRange<Int>?
+    private var lastPublishedQueueTotalCount: Int = -1
     private var lastRemoteSnapshot: PlaybackStateSnapshot?
     private var localOwnerUid: String?
     private var remoteAudioDevices: [SharedAudioDeviceDTO] = []
@@ -190,11 +192,17 @@ public final class FlowSyncCoordinator {
     private var remoteAnchorRate: Double = 0
     private var remoteAnchorDurationMs: Int64 = 0
 
-    // Throttling timestamps (monotonic uptime)
+    // Throttling timestamps (monotonic uptime) & trailing coalescers
     private var lastSeekSentUptime: TimeInterval = 0
     private var lastVolumeSentUptime: TimeInterval = 0
+    private var pendingThrottledSeekCommand: CommandPayload?
+    private var seekThrottleFlushTask: Task<Void, Never>?
+    private var pendingThrottledVolumeCommand: CommandPayload?
+    private var volumeThrottleFlushTask: Task<Void, Never>?
     private var lastBtHandoffCompletedUptime: TimeInterval = 0
     private var pendingAckWaiters: [String: CheckedContinuation<AckPayload?, Never>] = [:]
+    private var pendingPeerAudioOutputAfterHandoff: CommandPayload?
+    private var suppressBtConnectForActiveHandoff: Bool = false
 
     private func awaitBtHandoffCooldownIfNeeded() async {
         guard lastBtHandoffCompletedUptime > 0 else { return }
@@ -379,6 +387,17 @@ public final class FlowSyncCoordinator {
         disconnectGraceTask = nil
         remoteInactivityTask?.cancel()
         remoteInactivityTask = nil
+        seekThrottleFlushTask?.cancel()
+        seekThrottleFlushTask = nil
+        pendingThrottledSeekCommand = nil
+        volumeThrottleFlushTask?.cancel()
+        volumeThrottleFlushTask = nil
+        pendingThrottledVolumeCommand = nil
+        pendingPeerAudioOutputAfterHandoff = nil
+        suppressBtConnectForActiveHandoff = false
+        lastPublishedQueueVersion = -1
+        lastPublishedQueueWindowRange = nil
+        lastPublishedQueueTotalCount = -1
         let waiters = pendingAckWaiters
         pendingAckWaiters.removeAll()
         for (_, waiter) in waiters {
@@ -409,6 +428,11 @@ public final class FlowSyncCoordinator {
         canToggleBluetoothPower = await bluetoothController.canToggleBluetoothPower
         pairedAudioDevices = await bluetoothController.pairedAudioDevices()
         rebuildSharedAudioPool()
+        if isStarted && !pairedPeers.isEmpty {
+            beginAppNapActivityIfNeeded()
+        } else if !isStarted || pairedPeers.isEmpty {
+            releaseAppNapActivityIfNeeded()
+        }
     }
 
     // MARK: - Pairing Controls
@@ -448,6 +472,9 @@ public final class FlowSyncCoordinator {
     public func unpairPeer(deviceId: String) async {
         try? await security.removePeer(deviceId: deviceId)
         pairedPeers = await security.pairedPeers()
+        if pairedPeers.isEmpty {
+            releaseAppNapActivityIfNeeded()
+        }
         if connectedPeer?.peerId == deviceId {
             await transport.disconnectPeer(deviceId, code: FlowSyncConstants.closeCodeUnauthorized, reason: "UNPAIRED")
         }
@@ -611,24 +638,65 @@ public final class FlowSyncCoordinator {
 
         switch command.action {
         case .seek:
-            if now - lastSeekSentUptime < config.seekThrottleSeconds {
-                return
-            }
-            lastSeekSentUptime = now
-            seekLockUntilUptime = now + config.seekLockDurationSeconds
             if let posMs = command.positionMs {
                 remoteAnchorPositionMs = posMs
                 remoteAnchorUptime = now
+                seekLockUntilUptime = now + config.seekLockDurationSeconds
                 audioEngine.progressTracker.update(
                     currentTime: Double(posMs) / 1000.0,
                     duration: Double(remoteAnchorDurationMs) / 1000.0
                 )
             }
-
-        case .setVolume, .adjustVolume:
-            if now - lastVolumeSentUptime < config.volumeThrottleSeconds {
+            let elapsed = now - lastSeekSentUptime
+            if elapsed < config.seekThrottleSeconds {
+                pendingThrottledSeekCommand = command
+                if seekThrottleFlushTask == nil {
+                    let waitMs = max(10, Int(((config.seekThrottleSeconds - elapsed) * 1000.0).rounded(.up)))
+                    seekThrottleFlushTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(waitMs))
+                        guard let self, !Task.isCancelled else { return }
+                        self.seekThrottleFlushTask = nil
+                        guard let flushed = self.pendingThrottledSeekCommand else { return }
+                        self.pendingThrottledSeekCommand = nil
+                        self.sendRemoteCommand(flushed)
+                    }
+                }
                 return
             }
+            pendingThrottledSeekCommand = nil
+            seekThrottleFlushTask?.cancel()
+            seekThrottleFlushTask = nil
+            lastSeekSentUptime = now
+            seekLockUntilUptime = now + config.seekLockDurationSeconds
+
+        case .setVolume, .adjustVolume:
+            let elapsed = now - lastVolumeSentUptime
+            if elapsed < config.volumeThrottleSeconds {
+                if command.action == .adjustVolume,
+                   let pending = pendingThrottledVolumeCommand,
+                   pending.action == .adjustVolume {
+                    pendingThrottledVolumeCommand = CommandPayload.adjustVolume(
+                        delta: (pending.delta ?? 0) + (command.delta ?? 0)
+                    )
+                } else {
+                    pendingThrottledVolumeCommand = command
+                }
+                if volumeThrottleFlushTask == nil {
+                    let waitMs = max(10, Int(((config.volumeThrottleSeconds - elapsed) * 1000.0).rounded(.up)))
+                    volumeThrottleFlushTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(waitMs))
+                        guard let self, !Task.isCancelled else { return }
+                        self.volumeThrottleFlushTask = nil
+                        guard let flushed = self.pendingThrottledVolumeCommand else { return }
+                        self.pendingThrottledVolumeCommand = nil
+                        self.sendRemoteCommand(flushed)
+                    }
+                }
+                return
+            }
+            pendingThrottledVolumeCommand = nil
+            volumeThrottleFlushTask?.cancel()
+            volumeThrottleFlushTask = nil
             lastVolumeSentUptime = now
 
         default:
@@ -743,6 +811,10 @@ public final class FlowSyncCoordinator {
             remoteInactivityTask = nil
             isPeerTemporarilyDisconnected = false
             awaitingReconnectResolution = true
+            revisionGuard.reset(to: 0)
+            lastPublishedQueueVersion = -1
+            lastPublishedQueueWindowRange = nil
+            lastPublishedQueueTotalCount = -1
             beginAppNapActivityIfNeeded()
             connectedPeer = ConnectedPeerInfo(peerId: peerId, peerName: peerName, capabilities: capabilities)
             pairedPeers = await security.pairedPeers()
@@ -782,7 +854,10 @@ public final class FlowSyncCoordinator {
 
             self.connectedPeer = nil
             self.isPeerTemporarilyDisconnected = false
-            self.releaseAppNapActivityIfNeeded()
+            self.pendingPeerAudioOutputAfterHandoff = nil
+            if !self.isStarted || self.pairedPeers.isEmpty {
+                self.releaseAppNapActivityIfNeeded()
+            }
             self.remoteAudioDevices = []
             self.rebuildSharedAudioPool()
 
@@ -1048,6 +1123,14 @@ public final class FlowSyncCoordinator {
             if let index = command.index {
                 audioEngine.playTrack(at: index)
             }
+        case .removeQueueIndex:
+            if let index = command.index {
+                audioEngine.removeFromQueue(at: index)
+            }
+        case .moveQueueItem:
+            if let fromIndex = command.fromIndex, let toIndex = command.toIndex {
+                audioEngine.moveQueueItem(from: fromIndex, to: toIndex)
+            }
         case .playTrackContext:
             if let tracks = command.tracks {
                 let ymTracks = tracks.map { $0.toYMTrack() }
@@ -1213,6 +1296,7 @@ public final class FlowSyncCoordinator {
         guard !Task.isCancelled, handoffState.isInProgress else { return false }
 
         // 2. Smart Bluetooth controller preparation (turn BT ON now; defer single-point openConnection until commit)
+        suppressBtConnectForActiveHandoff = false
         let shouldPrepareBluetooth = prepare.headphoneMode != .speakersOnly &&
             (prepare.transferHeadphones || preferredHeadphoneMac != nil || (autoManageBluetooth && prepare.headphoneMode == .singlePointAuto))
         if shouldPrepareBluetooth {
@@ -1223,14 +1307,9 @@ public final class FlowSyncCoordinator {
                 autoManageBluetooth: autoManageBluetooth,
                 timeoutMs: prepare.timeoutMs
             )
-            if case .failed(let reason, let message) = btResult {
-                await abortIncomingPreparation(
-                    reason: reason,
-                    restoreOwnerId: previousOwner,
-                    message: message,
-                    notifyPeerId: fromPeerId
-                )
-                return false
+            if case .failed(_, let message) = btResult {
+                suppressBtConnectForActiveHandoff = true
+                lastErrorMessage = "\(message) — воспроизведение продолжится через динамики Mac"
             }
         }
 
@@ -1292,7 +1371,7 @@ public final class FlowSyncCoordinator {
             )
             let wasPlaying = effectiveSnapshot.isPlaying
 
-            if outgoing.transferHeadphones && outgoing.headphoneMode == .singlePointAuto {
+            if outgoing.transferHeadphones && outgoing.headphoneMode == .singlePointAuto && !suppressBtConnectForActiveHandoff {
                 if ready.bluetoothReleased != true {
                     try? await Task.sleep(for: .milliseconds(1000))
                 }
@@ -1315,6 +1394,16 @@ public final class FlowSyncCoordinator {
                 }
                 lastBtHandoffCompletedUptime = uptimeProvider()
             }
+            suppressBtConnectForActiveHandoff = false
+            seekThrottleFlushTask?.cancel()
+            seekThrottleFlushTask = nil
+            pendingThrottledSeekCommand = nil
+            volumeThrottleFlushTask?.cancel()
+            volumeThrottleFlushTask = nil
+            pendingThrottledVolumeCommand = nil
+            lastPublishedQueueVersion = -1
+            lastPublishedQueueWindowRange = nil
+            lastPublishedQueueTotalCount = -1
 
             activeOwnerId = localDeviceId
             stateRevision += 1
@@ -1406,6 +1495,10 @@ public final class FlowSyncCoordinator {
         )
         try? await sendEnvelope(payload: .handoffCommit(commit), to: peerId)
         handoffState = .idle
+        if let pendingOutput = pendingPeerAudioOutputAfterHandoff {
+            pendingPeerAudioOutputAfterHandoff = nil
+            try? await sendEnvelope(payload: .command(pendingOutput), to: peerId)
+        }
 
         lastRemoteSnapshot = snapshot
         remoteAnchorPositionMs = exactPosMs
@@ -1437,6 +1530,7 @@ public final class FlowSyncCoordinator {
 
             if let prepare = incoming?.prepare,
                prepare.headphoneMode == .singlePointAuto &&
+               !suppressBtConnectForActiveHandoff &&
                 (prepare.transferHeadphones || preferredHeadphoneMac != nil || autoManageBluetooth) {
                 if commit.bluetoothReleased != true {
                     try? await Task.sleep(for: .milliseconds(1000))
@@ -1462,6 +1556,16 @@ public final class FlowSyncCoordinator {
                 }
                 lastBtHandoffCompletedUptime = uptimeProvider()
             }
+            suppressBtConnectForActiveHandoff = false
+            seekThrottleFlushTask?.cancel()
+            seekThrottleFlushTask = nil
+            pendingThrottledSeekCommand = nil
+            volumeThrottleFlushTask?.cancel()
+            volumeThrottleFlushTask = nil
+            pendingThrottledVolumeCommand = nil
+            lastPublishedQueueVersion = -1
+            lastPublishedQueueWindowRange = nil
+            lastPublishedQueueTotalCount = -1
 
             activeOwnerId = localDeviceId
             stateRevision += 1
@@ -1527,6 +1631,8 @@ public final class FlowSyncCoordinator {
         handoffTimeoutTask?.cancel()
         pendingOutgoingHandoff = nil
         pendingIncomingHandoff = nil
+        pendingPeerAudioOutputAfterHandoff = nil
+        suppressBtConnectForActiveHandoff = false
         audioEngine.discardPreparedHandoff()
         _ = await bluetoothController.restoreBluetoothAfterAbort(autoManageBluetooth: autoManageBluetooth)
         handoffState = .failed(reason: abort.reason, message: abort.message ?? abort.reason.rawValue)
@@ -1542,6 +1648,8 @@ public final class FlowSyncCoordinator {
         handoffTimeoutTask?.cancel()
         pendingIncomingHandoff = nil
         pendingOutgoingHandoff = nil
+        pendingPeerAudioOutputAfterHandoff = nil
+        suppressBtConnectForActiveHandoff = false
         audioEngine.discardPreparedHandoff()
         _ = await bluetoothController.restoreBluetoothAfterAbort(autoManageBluetooth: autoManageBluetooth)
         handoffState = .failed(reason: reason, message: message)
@@ -1880,16 +1988,17 @@ public final class FlowSyncCoordinator {
         }
 
         if device.hostPlatform == "android" {
+            let cmd = CommandPayload.selectAudioOutput(
+                deviceId: device.systemDeviceId ?? device.id,
+                headphoneMac: nil,
+                headphoneName: device.name,
+                targetPlatform: "android"
+            )
             if isLocalOwner, connectedPeer != nil {
+                headphoneMode = .speakersOnly
+                pendingPeerAudioOutputAfterHandoff = cmd
                 await initiateHandoffToPeer()
-            }
-            if let peer = connectedPeer {
-                let cmd = CommandPayload.selectAudioOutput(
-                    deviceId: device.systemDeviceId ?? device.id,
-                    headphoneMac: nil,
-                    headphoneName: device.name,
-                    targetPlatform: "android"
-                )
+            } else if let peer = connectedPeer {
                 try? await sendEnvelope(payload: .command(cmd), to: peer.peerId)
             }
         }
@@ -1947,7 +2056,17 @@ public final class FlowSyncCoordinator {
             isWaveActive: audioEngine.isWaveMode,
             vibe: effectiveVibe
         )
-        let shouldIncludeWindow = includeQueueWindow || (audioEngine.queueVersion != lastPublishedQueueVersion)
+        let queueCount = audioEngine.queue.count
+        let clampedIdx = queueCount > 0 ? max(0, min(audioEngine.currentIndex, queueCount - 1)) : 0
+        let shiftedOutsideWindow: Bool = {
+            guard !audioEngine.isRemoteControlled, queueCount > 0 else { return false }
+            guard let range = lastPublishedQueueWindowRange else { return true }
+            if lastPublishedQueueTotalCount != queueCount { return true }
+            let nearStart = clampedIdx < range.lowerBound + 1 && range.lowerBound > 0
+            let nearEnd = clampedIdx + 5 > range.upperBound && range.upperBound < queueCount - 1
+            return nearStart || nearEnd || !range.contains(clampedIdx)
+        }()
+        let shouldIncludeWindow = includeQueueWindow || (audioEngine.queueVersion != lastPublishedQueueVersion) || shiftedOutsideWindow
         let snapshot = audioEngine.buildPlaybackSnapshot(
             ownerId: owner,
             likedTrackIds: likesService.likedTrackIds,
@@ -1956,6 +2075,13 @@ public final class FlowSyncCoordinator {
         )
         if shouldIncludeWindow {
             lastPublishedQueueVersion = audioEngine.queueVersion
+            lastPublishedQueueTotalCount = snapshot.totalQueueCount
+            if let window = snapshot.queueWindow, !window.isEmpty {
+                let end = snapshot.queueWindowStart + window.count - 1
+                lastPublishedQueueWindowRange = snapshot.queueWindowStart...end
+            } else {
+                lastPublishedQueueWindowRange = nil
+            }
         }
         return snapshot
     }

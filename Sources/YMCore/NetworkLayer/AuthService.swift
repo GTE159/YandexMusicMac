@@ -91,6 +91,7 @@ public final class AuthService {
                     }
                 }
                 await OfflineDownloadManager.shared.loadIndexIfNeeded()
+                await FlowSyncCoordinator.shared.startIfEnabled(ownerUid: savedUid)
                 await self?.validateSavedSession(expectedGeneration: gen)
             }
         }
