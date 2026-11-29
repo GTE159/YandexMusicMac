@@ -1829,14 +1829,18 @@ struct FlowSyncPhase2Tests {
             stateRevision: 2,
             payload: .handoffPrepare(pushPrepare)
         )))
-        try await Task.sleep(for: .milliseconds(80))
 
-        let sentEnvelopes = await harness.transport.sentEnvelopes
-        let sentReady = sentEnvelopes.contains { item in
-            if case .handoffReady(let ready) = item.envelope.payload {
-                return ready.ready
+        var sentReady = false
+        for _ in 0..<80 {
+            let sentEnvelopes = await harness.transport.sentEnvelopes
+            sentReady = sentEnvelopes.contains { item in
+                if case .handoffReady(let ready) = item.envelope.payload {
+                    return ready.ready
+                }
+                return false
             }
-            return false
+            if sentReady { break }
+            try await Task.sleep(for: .milliseconds(25))
         }
         #expect(sentReady == true)
 
