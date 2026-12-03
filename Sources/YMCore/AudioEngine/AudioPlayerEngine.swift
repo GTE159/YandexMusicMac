@@ -24,7 +24,13 @@ public final class AudioPlayerEngine {
 
     public let progressTracker = PlaybackProgressTracker()
     public private(set) var currentTrack: YMTrack?
-    public private(set) var isPlaying: Bool = false
+    public private(set) var isPlaying: Bool = false {
+        didSet {
+            if oldValue != isPlaying {
+                onPlaybackActivityChanged?(isPlaying)
+            }
+        }
+    }
     public private(set) var isLoading: Bool = false
     public private(set) var queue: [YMTrack] = []
     public private(set) var currentIndex: Int = 0
@@ -165,6 +171,7 @@ public final class AudioPlayerEngine {
     public var onWaveTrackOutcome: (@MainActor (YMTrack, YMWaveTrackOutcome) -> Void)?
     public var onRemoteCommand: (@MainActor (CommandPayload) -> Void)?
     public var onLocalStateChanged: (@MainActor () -> Void)?
+    public var onPlaybackActivityChanged: (@MainActor (Bool) -> Void)?
 
     // MARK: - Internal Player Resources & Crossfade Engine
 
@@ -194,6 +201,8 @@ public final class AudioPlayerEngine {
     @ObservationIgnored private var itemErrorLogObserver: (any NSObjectProtocol)?
     @ObservationIgnored private var itemStalledObserver: (any NSObjectProtocol)?
     @ObservationIgnored private var itemStatusObserver: NSKeyValueObservation?
+    @ObservationIgnored private var timeControlStatusObserver: NSKeyValueObservation?
+    @ObservationIgnored private var stallMonitorTask: Task<Void, Never>?
     @ObservationIgnored private var sleepObserver: (any NSObjectProtocol)?
     @ObservationIgnored private var wakeObserver: (any NSObjectProtocol)?
     @ObservationIgnored private var appObservers: [any NSObjectProtocol] = []
@@ -771,6 +780,10 @@ public final class AudioPlayerEngine {
             outgoingPlayer?.play()
         }
         isPlaying = true
+        if let currentItem = player.currentItem,
+           player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+            scheduleStallRecoveryIfNeeded(for: currentItem)
+        }
         NowPlayingController.shared.updatePlaybackState(isPlaying: true, currentTime: actualPlaybackTime)
         onLocalStateChanged?()
     }
@@ -780,6 +793,8 @@ public final class AudioPlayerEngine {
             onRemoteCommand?(.pause())
             return
         }
+        stallMonitorTask?.cancel()
+        stallMonitorTask = nil
         recordPlaybackSession() // Fix: Record played seconds BEFORE setting isPlaying = false!
         halPlayTask?.cancel()
         halPlayTask = nil
@@ -1195,15 +1210,44 @@ public final class AudioPlayerEngine {
                 resolvedStream = preloaded.stream
                 self.nextPreloadedStream = nil
             } else {
-                do {
-                    resolvedStream = try await self.streamResolver(
-                        track.id,
-                        self.qualitySettings.preset,
-                        self.qualitySettings.codecPreference,
-                        forceRefresh
-                    )
-                } catch {
-                    print("[AudioEngine] Error resolving stream URL for track \(track.id): \(error)")
+                let retryDelaysNs: [UInt64] = [600_000_000, 1_500_000_000]
+                var attempt = 0
+                while true {
+                    do {
+                        resolvedStream = try await self.streamResolver(
+                            track.id,
+                            self.qualitySettings.preset,
+                            self.qualitySettings.codecPreference,
+                            forceRefresh || attempt > 0
+                        )
+                        break
+                    } catch is CancellationError {
+                        return
+                    } catch let apiError as YMAPIError {
+                        if case .unauthorized = apiError {
+                            print("[AudioEngine] Unauthorized resolving stream for track \(track.id)")
+                            break
+                        }
+                        print("[AudioEngine] Error resolving stream URL for track \(track.id) (attempt \(attempt + 1)): \(apiError)")
+                        if attempt < retryDelaysNs.count, !Task.isCancelled, self.currentTrack?.id == track.id {
+                            let delayNs = retryDelaysNs[attempt]
+                            attempt += 1
+                            try? await Task.sleep(nanoseconds: delayNs)
+                            guard !Task.isCancelled, self.currentTrack?.id == track.id else { return }
+                            continue
+                        }
+                        break
+                    } catch {
+                        print("[AudioEngine] Error resolving stream URL for track \(track.id) (attempt \(attempt + 1)): \(error)")
+                        if attempt < retryDelaysNs.count, !Task.isCancelled, self.currentTrack?.id == track.id {
+                            let delayNs = retryDelaysNs[attempt]
+                            attempt += 1
+                            try? await Task.sleep(nanoseconds: delayNs)
+                            guard !Task.isCancelled, self.currentTrack?.id == track.id else { return }
+                            continue
+                        }
+                        break
+                    }
                 }
             }
 
@@ -1216,6 +1260,7 @@ public final class AudioPlayerEngine {
                 self.isPlaying = false
                 self.cancelCrossfade(stopOutgoing: true)
                 NowPlayingController.shared.updatePlaybackState(isPlaying: false, currentTime: self.actualPlaybackTime)
+                self.onLocalStateChanged?()
                 return
             }
 
@@ -1529,6 +1574,22 @@ public final class AudioPlayerEngine {
                 guard let self, let item else { return }
                 if Date().timeIntervalSince(self.currentStreamFetchedAt) > 120 {
                     self.handleStreamFailure(for: item)
+                } else {
+                    self.scheduleStallRecoveryIfNeeded(for: item)
+                }
+            }
+        }
+
+        self.timeControlStatusObserver = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self, weak item] observedPlayer, _ in
+            MainActor.assumeIsolated {
+                guard let self, let item, self.player.currentItem === item else { return }
+                if observedPlayer.timeControlStatus == .waitingToPlayAtSpecifiedRate &&
+                    (self.isPlaying || observedPlayer.rate > 0) &&
+                    !self.isCurrentItemOffline {
+                    self.scheduleStallRecoveryIfNeeded(for: item)
+                } else {
+                    self.stallMonitorTask?.cancel()
+                    self.stallMonitorTask = nil
                 }
             }
         }
@@ -1560,6 +1621,9 @@ public final class AudioPlayerEngine {
                         }
                         self.isPlaying = true
                         self.trackStartTimestamp = Date()
+                        if self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                            self.scheduleStallRecoveryIfNeeded(for: item)
+                        }
                     } else {
                         self.isPlaying = false
                     }
@@ -1581,6 +1645,9 @@ public final class AudioPlayerEngine {
                 }
                 isPlaying = true
                 trackStartTimestamp = Date()
+                if player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                    scheduleStallRecoveryIfNeeded(for: item)
+                }
             } else {
                 isPlaying = false
             }
@@ -1666,6 +1733,7 @@ public final class AudioPlayerEngine {
             print("[AudioEngine] Max stream retry count reached or no current track.")
             isLoading = false
             isPlaying = false
+            onLocalStateChanged?()
             return
         }
 
@@ -1724,7 +1792,25 @@ public final class AudioPlayerEngine {
                 print("[AudioEngine] Error during stream recovery: \(error)")
                 self.isLoading = false
                 self.isPlaying = false
+                self.onLocalStateChanged?()
             }
+        }
+    }
+
+    private func scheduleStallRecoveryIfNeeded(for item: AVPlayerItem) {
+        guard !isCurrentItemOffline, !isUsingHALForCurrentTrack else { return }
+        guard stallMonitorTask == nil else { return }
+        stallMonitorTask = Task { @MainActor [weak self, weak item] in
+            try? await Task.sleep(for: .seconds(7))
+            guard let self, let item, !Task.isCancelled else { return }
+            self.stallMonitorTask = nil
+            guard self.isPlaying,
+                  self.player.currentItem === item,
+                  self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate else {
+                return
+            }
+            print("[AudioEngine] Playback stalled in waitingToPlayAtSpecifiedRate for >7s, triggering recovery")
+            self.handleStreamFailure(for: item)
         }
     }
 
@@ -2254,6 +2340,10 @@ public final class AudioPlayerEngine {
             player.currentItem?.cancelPendingSeeks()
             player.currentItem?.asset.cancelLoading()
         }
+        stallMonitorTask?.cancel()
+        stallMonitorTask = nil
+        timeControlStatusObserver?.invalidate()
+        timeControlStatusObserver = nil
         itemStatusObserver?.invalidate()
         itemStatusObserver = nil
         if let endObs = itemEndObserver {
@@ -2547,16 +2637,19 @@ public final class AudioPlayerEngine {
     public func applyRemoteSnapshot(
         _ snapshot: PlaybackStateSnapshot,
         interpolatedPositionSeconds: Double,
-        preserveSeekPosition: Bool = false
+        preserveSeekPosition: Bool = false,
+        preserveVolume: Bool = false
     ) {
         self.isRemoteControlled = true
         self.isPlaying = snapshot.isPlaying
         self.isLoading = snapshot.isBuffering
         self.repeatMode = snapshot.repeatMode
         self.isShuffleEnabled = snapshot.isShuffled
-        self.isSuppressingVolumeSideEffects = true
-        self.volume = max(0, min(1, snapshot.volume))
-        self.isSuppressingVolumeSideEffects = false
+        if !preserveVolume {
+            self.isSuppressingVolumeSideEffects = true
+            self.volume = max(0, min(1, snapshot.volume))
+            self.isSuppressingVolumeSideEffects = false
+        }
         self.isVolumeBypassedForBitPerfect = snapshot.isVolumeFixed
         self.remoteOutputInfo = snapshot.audioOutputInfo
         self.isWaveMode = snapshot.rotorState?.isWaveActive ?? false
@@ -2604,11 +2697,15 @@ public final class AudioPlayerEngine {
         ownerId: String,
         likedTrackIds: Set<String> = [],
         rotorState: RotorSyncDTO? = nil,
-        includeQueueWindow: Bool = true
+        includeQueueWindow: Bool = true,
+        queueWindowBack: Int = FlowSyncConstants.queueWindowBack,
+        queueWindowAhead: Int = FlowSyncConstants.queueWindowAhead
     ) -> PlaybackStateSnapshot {
         let slice = FlowSyncQueueWindow.slice(
             queue: queue,
             currentIndex: currentIndex,
+            back: queueWindowBack,
+            ahead: queueWindowAhead,
             includeWindow: includeQueueWindow,
             likedTrackIds: likedTrackIds
         )

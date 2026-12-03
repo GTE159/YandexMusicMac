@@ -36,6 +36,7 @@ public final class ImagePipeline {
 
     private let memoryCache: ImageMemoryCache
     private var inFlightTasks: [String: Task<(CGImage, Int)?, Never>] = [:]
+    public var peerCoverFallback: (@Sendable (_ coverUri: String) async -> Data?)?
 
     public init(maxMemoryCost: Int = 15 * 1024 * 1024) {
         self.memoryCache = ImageMemoryCache(maxCost: maxMemoryCost)
@@ -82,20 +83,26 @@ public final class ImagePipeline {
         case .large: maxPixelSize = 400
         }
 
+        let fallbackProvider = peerCoverFallback
         let task = Task.detached(priority: .userInitiated) { () -> (CGImage, Int)? in
             if let offlineData = await OfflineStorageStore.shared.localCoverData(for: coverUri),
                !Task.isCancelled,
                let localResult = ImageDownsampler.downsampleCGImageWithCost(data: offlineData, maxPixelSize: maxPixelSize) {
                 return localResult
             }
-            guard !Task.isCancelled, let url = YMCoverURLBuilder.buildURL(from: coverUri, size: size) else {
-                return nil
+            if !Task.isCancelled,
+               let url = YMCoverURLBuilder.buildURL(from: coverUri, size: size),
+               let result = await ImageDownsampler.fetchAndDownsampleCGImageWithCost(from: url, maxPixelSize: maxPixelSize),
+               !Task.isCancelled {
+                return result
             }
-            guard let result = await ImageDownsampler.fetchAndDownsampleCGImageWithCost(from: url, maxPixelSize: maxPixelSize),
-                  !Task.isCancelled else {
-                return nil
+            if !Task.isCancelled,
+               let peerData = await fallbackProvider?(coverUri),
+               !Task.isCancelled,
+               let peerResult = ImageDownsampler.downsampleCGImageWithCost(data: peerData, maxPixelSize: maxPixelSize) {
+                return peerResult
             }
-            return result
+            return nil
         }
 
         inFlightTasks[keyString] = task

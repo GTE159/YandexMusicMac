@@ -19,6 +19,11 @@ public actor YMNetworkClient {
     /// Bounded in-memory LRC cache (max 12 tracks) so switching lyrics display modes is instant
     private var lyricsLRCCache: [String: YMSyncedLyrics] = [:]
     private var lyricsLRCCacheOrder: [String] = []
+    private var peerLyricsFallback: (@Sendable (_ cleanTrackId: String, _ wantLrc: Bool) async -> String?)?
+
+    public func setPeerLyricsFallback(_ fallback: (@Sendable (_ cleanTrackId: String, _ wantLrc: Bool) async -> String?)?) {
+        self.peerLyricsFallback = fallback
+    }
 
     public static let userAgent = "Yandex-Music-API"
     public static let clientHeader = "YandexMusicAndroid/24023621"
@@ -360,6 +365,29 @@ public actor YMNetworkClient {
         }
     }
 
+    private func isRecoverableNetworkOrServerError(_ error: Error?) -> Bool {
+        guard let error else { return false }
+        if error is URLError { return true }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain || nsError.domain == NSPOSIXErrorDomain {
+            return true
+        }
+        if let apiError = error as? YMAPIError, case .httpError(let statusCode, _) = apiError {
+            return statusCode == 429 || statusCode >= 500
+        }
+        return false
+    }
+
+    private func pickMoreRelevantError(_ a: Error?, _ b: Error?) -> Error? {
+        guard let a else { return b }
+        guard let b else { return a }
+        if let apiA = a as? YMAPIError, case .unauthorized = apiA { return a }
+        if let apiB = b as? YMAPIError, case .unauthorized = apiB { return b }
+        if isRecoverableNetworkOrServerError(a) { return a }
+        if isRecoverableNetworkOrServerError(b) { return b }
+        return b
+    }
+
     /// Internal helper requesting direct CDN stream via GET /get-file-info for either Desktop or Android protocol
     private func fetchFileInfoStream(
         trackId: String,
@@ -367,7 +395,7 @@ public actor YMNetworkClient {
         codecs: String,
         expectedBitrateHint: Int? = nil,
         useDesktopClient: Bool
-    ) async -> (info: YMDownloadInfo?, isUnauthorized: Bool) {
+    ) async -> (info: YMDownloadInfo?, isUnauthorized: Bool, error: Error?) {
         let ts = String(Int(Date().timeIntervalSince1970))
         let cleanTrackId = trackId.components(separatedBy: ":").first ?? trackId
         let secretKey = useDesktopClient ? YMAudioURLSigner.desktopFileInfoSecretKey : YMAudioURLSigner.fileInfoSecretKey
@@ -400,7 +428,7 @@ public actor YMNetworkClient {
             )
 
             guard (200...299).contains(response.statusCode) else {
-                return (nil, false)
+                return (nil, false, YMAPIError.httpError(statusCode: response.statusCode, data: data))
             }
 
             let payload: YMFileInfoPayload?
@@ -411,14 +439,14 @@ public actor YMNetworkClient {
                 payload = try? decoder.decode(YMFileInfoPayload.self, from: data)
             }
 
-            guard let payload = payload else { return (nil, false) }
+            guard let payload = payload else { return (nil, false, nil) }
             if payload.downloadInfo?.isEncrypted == true {
-                return (nil, false)
+                return (nil, false, nil)
             }
 
             guard let directUrlStr = payload.downloadInfo?.effectiveURLString ?? payload.url ?? payload.urls?.first,
                   let directURL = URL(string: directUrlStr) else {
-                return (nil, false)
+                return (nil, false, nil)
             }
 
             let returnedCodec = (payload.downloadInfo?.codec ?? payload.codec ?? "mp3").lowercased()
@@ -453,14 +481,14 @@ public actor YMNetworkClient {
                 direct: true,
                 lossless: isLossless
             )
-            return (info, false)
+            return (info, false, nil)
         } catch let apiError as YMAPIError {
             if case .unauthorized = apiError {
-                return (nil, true)
+                return (nil, true, apiError)
             }
-            return (nil, false)
+            return (nil, false, apiError)
         } catch {
-            return (nil, false)
+            return (nil, false, error)
         }
     }
 
@@ -470,7 +498,7 @@ public actor YMNetworkClient {
         quality: String = "lossless",
         codecs: String,
         expectedBitrateHint: Int? = nil
-    ) async -> YMDownloadInfo? {
+    ) async -> (info: YMDownloadInfo?, error: Error?) {
         let desktopResult = await fetchFileInfoStream(
             trackId: trackId,
             quality: quality,
@@ -479,10 +507,10 @@ public actor YMNetworkClient {
             useDesktopClient: true
         )
         if let info = desktopResult.info {
-            return info
+            return (info, nil)
         }
         if desktopResult.isUnauthorized {
-            return nil
+            return (nil, desktopResult.error ?? YMAPIError.unauthorized)
         }
         let fallbackResult = await fetchFileInfoStream(
             trackId: trackId,
@@ -491,12 +519,15 @@ public actor YMNetworkClient {
             expectedBitrateHint: expectedBitrateHint,
             useDesktopClient: false
         )
-        return fallbackResult.info
+        if let info = fallbackResult.info {
+            return (info, nil)
+        }
+        return (nil, pickMoreRelevantError(desktopResult.error, fallbackResult.error))
     }
 
     /// Resolves direct stream URL taking into account requested quality preset and codec preference.
-    /// Gathers all available stream variants (Lossless, HQ 320k, 192k, 128k, 64k) in parallel via async let
-    /// and caches availableStreamInfos in memory to avoid redundant queries on preset switches.
+    /// Fetches `/download-info` and lossless `/get-file-info` first, querying additional `/get-file-info` codecs
+    /// only when needed (catalog failure, missing requested preset/codec, or direct CDN variant refresh).
     public func resolveAudioStream(
         for trackId: String,
         preset: YMAudioQualityPreset = .high320,
@@ -504,13 +535,31 @@ public actor YMNetworkClient {
         specificInfo: YMDownloadInfo? = nil,
         forceRefresh: Bool = false
     ) async throws -> YMResolvedAudioStream {
+        try await resolveAudioStreamInternal(
+            for: trackId,
+            preset: preset,
+            codecPreference: codecPreference,
+            specificInfo: specificInfo,
+            forceRefresh: forceRefresh,
+            internalRetryDone: false
+        )
+    }
+
+    private func resolveAudioStreamInternal(
+        for trackId: String,
+        preset: YMAudioQualityPreset,
+        codecPreference: YMAudioCodecPreference,
+        specificInfo: YMDownloadInfo?,
+        forceRefresh: Bool,
+        internalRetryDone: Bool
+    ) async throws -> YMResolvedAudioStream {
         let cleanTrackId = trackId.components(separatedBy: ":").first ?? trackId
         if forceRefresh {
             streamInfosCache.removeValue(forKey: cleanTrackId)
         }
 
         let allOptions: [YMDownloadInfo]
-        var catalogError: Error? = nil
+        var lastRelevantError: Error? = nil
 
         if !forceRefresh,
            let cached = streamInfosCache[cleanTrackId],
@@ -521,7 +570,6 @@ public actor YMNetworkClient {
             async let catalogTask: (infos: [YMDownloadInfo], error: Error?) = {
                 do {
                     let catalog = try await getDownloadInfo(for: cleanTrackId)
-                    // Оставляем все поддерживаемые потоки каталога (MP3 320/192/128, AAC 192/64), отсеивая только flac
                     let filtered = catalog.filter { !($0.codec.lowercased().contains("flac")) }
                     return (filtered, nil)
                 } catch {
@@ -530,33 +578,55 @@ public actor YMNetworkClient {
                 }
             }()
 
-            // Запрашиваем конкретные кодеки с quality="lossless" — это стандартный способ получить от /get-file-info
-            // максимальный поток для каждого кодека (FLAC, MP3 320k, AAC, HE-AAC) без ошибок валидации подписи.
-            async let flacTask = fetchFileInfoStream(trackId: cleanTrackId, quality: "lossless", codecs: "flac,flac-mp4", expectedBitrateHint: 1000)
-            async let mp3HqTask = fetchFileInfoStream(trackId: cleanTrackId, quality: "lossless", codecs: "mp3", expectedBitrateHint: 320)
-            async let aacHqTask = fetchFileInfoStream(trackId: cleanTrackId, quality: "lossless", codecs: "aac,aac-mp4", expectedBitrateHint: 256)
-            async let heAacTask = fetchFileInfoStream(trackId: cleanTrackId, quality: "lossless", codecs: "he-aac,he-aac-mp4", expectedBitrateHint: 64)
-
-            let (catalogResult, flacInfo, mp3HqInfo, aacHqInfo, heAacInfo) = await (
-                catalogTask,
-                flacTask,
-                mp3HqTask,
-                aacHqTask,
-                heAacTask
+            async let flacTask = fetchFileInfoStream(
+                trackId: cleanTrackId,
+                quality: "lossless",
+                codecs: "flac,flac-mp4",
+                expectedBitrateHint: 1000
             )
 
+            let (catalogResult, flacResult) = await (catalogTask, flacTask)
             let catalogInfos = catalogResult.infos
-            catalogError = catalogResult.error
+            let catalogError = catalogResult.error
+            lastRelevantError = pickMoreRelevantError(catalogError, flacResult.error)
 
             var candidates: [YMDownloadInfo] = []
-            // 1. Сначала добавляем прямые потоки из /get-file-info (FLAC, MP3 320, AAC, HE-AAC)
-            if let flac = flacInfo { candidates.append(flac) }
-            if let mp3Hq = mp3HqInfo { candidates.append(mp3Hq) }
-            if let aacHq = aacHqInfo { candidates.append(aacHq) }
-            if let heAac = heAacInfo { candidates.append(heAac) }
-
-            // 2. Затем добавляем все потоки из каталога /download-info (MP3 320/192/128, AAC 192/64)
+            if let flac = flacResult.info { candidates.append(flac) }
             candidates.append(contentsOf: catalogInfos)
+
+            let fallbackSpecs = determineFallbackFileInfoSpecs(
+                candidates: candidates,
+                catalogError: catalogError,
+                preset: preset,
+                codecPreference: codecPreference,
+                specificInfo: specificInfo
+            )
+
+            if !fallbackSpecs.isEmpty {
+                let extraResults = await withTaskGroup(of: (info: YMDownloadInfo?, error: Error?).self) { group in
+                    for spec in fallbackSpecs {
+                        group.addTask {
+                            await self.fetchFileInfoStream(
+                                trackId: cleanTrackId,
+                                quality: "lossless",
+                                codecs: spec.codecs,
+                                expectedBitrateHint: spec.hint
+                            )
+                        }
+                    }
+                    var collected: [(info: YMDownloadInfo?, error: Error?)] = []
+                    for await res in group {
+                        collected.append(res)
+                    }
+                    return collected
+                }
+                for res in extraResults {
+                    if let info = res.info {
+                        candidates.append(info)
+                    }
+                    lastRelevantError = pickMoreRelevantError(lastRelevantError, res.error)
+                }
+            }
 
             var dedupMap: [String: YMDownloadInfo] = [:]
             var uniqueURLs = Set<String>()
@@ -571,7 +641,6 @@ public actor YMNetworkClient {
 
                 let key = "\(stream.codec.lowercased())_\(stream.bitrateInKbps)"
                 if let existing = dedupMap[key] {
-                    // Предпочитаем прямой CDN-поток каталожному при одинаковом кодеке и битрейте
                     if !existing.isDirectCdnStream && stream.isDirectCdnStream {
                         dedupMap[key] = stream
                     }
@@ -610,12 +679,13 @@ public actor YMNetworkClient {
             selected = found
         } else if let specific = specificInfo {
             if specific.isDirectCdnStream && !forceRefresh {
-                return try await resolveAudioStream(
+                return try await resolveAudioStreamInternal(
                     for: trackId,
                     preset: preset,
                     codecPreference: codecPreference,
                     specificInfo: specificInfo,
-                    forceRefresh: true
+                    forceRefresh: true,
+                    internalRetryDone: internalRetryDone
                 )
             }
             selected = specific
@@ -624,8 +694,22 @@ public actor YMNetworkClient {
         } else if let fallback = allOptions.selectBestAudioDownloadInfo() {
             selected = fallback
         } else {
-            if let catalogError = catalogError as? YMAPIError, case .unauthorized = catalogError {
+            if let apiErr = lastRelevantError as? YMAPIError, case .unauthorized = apiErr {
                 throw YMAPIError.unauthorized
+            }
+            if forceRefresh, !internalRetryDone, isRecoverableNetworkOrServerError(lastRelevantError) {
+                try? await Task.sleep(for: .milliseconds(400))
+                return try await resolveAudioStreamInternal(
+                    for: trackId,
+                    preset: preset,
+                    codecPreference: codecPreference,
+                    specificInfo: specificInfo,
+                    forceRefresh: true,
+                    internalRetryDone: true
+                )
+            }
+            if isRecoverableNetworkOrServerError(lastRelevantError), let err = lastRelevantError {
+                throw err
             }
             throw YMAPIError.decodingError("No suitable audio download stream found for track \(trackId)")
         }
@@ -642,6 +726,82 @@ public actor YMNetworkClient {
         }
 
         return YMResolvedAudioStream(url: finalURL, downloadInfo: selected, allAvailableInfos: allOptions)
+    }
+
+    private func determineFallbackFileInfoSpecs(
+        candidates: [YMDownloadInfo],
+        catalogError: Error?,
+        preset: YMAudioQualityPreset,
+        codecPreference: YMAudioCodecPreference,
+        specificInfo: YMDownloadInfo?
+    ) -> [(codecs: String, hint: Int)] {
+        var specs: [(codecs: String, hint: Int)] = []
+        var added = Set<String>()
+        func add(_ codecs: String, _ hint: Int) {
+            if added.insert(codecs).inserted {
+                specs.append((codecs, hint))
+            }
+        }
+
+        if let specific = specificInfo {
+            let hasDirectMatch = candidates.contains {
+                $0.matchesVariant(specific) && (!specific.isDirectCdnStream || $0.isDirectCdnStream)
+            }
+            if !hasDirectMatch && !specific.isLossless {
+                let c = specific.codec.lowercased()
+                if c.contains("mp3") {
+                    add("mp3", 320)
+                } else if c.contains("he-aac") {
+                    add("he-aac,he-aac-mp4", 64)
+                } else if c.contains("aac") {
+                    add("aac,aac-mp4", 256)
+                } else {
+                    add("mp3", 320)
+                    add("aac,aac-mp4", 256)
+                }
+            }
+            return specs
+        }
+
+        let nonLossless = candidates.filter { !$0.isLossless }
+        if catalogError != nil || nonLossless.isEmpty {
+            add("mp3", 320)
+            add("aac,aac-mp4", 256)
+            if preset == .low64 || codecPreference == .heAac {
+                add("he-aac,he-aac-mp4", 64)
+            }
+        } else {
+            switch codecPreference {
+            case .mp3:
+                if !nonLossless.contains(where: { $0.codec.lowercased().contains("mp3") }) {
+                    add("mp3", 320)
+                }
+            case .aac:
+                if !nonLossless.contains(where: {
+                    let c = $0.codec.lowercased()
+                    return c.contains("aac") && !c.contains("he-aac")
+                }) {
+                    add("aac,aac-mp4", 256)
+                }
+            case .heAac:
+                if !nonLossless.contains(where: {
+                    let c = $0.codec.lowercased()
+                    return c.contains("he-aac") || c.contains("aac-mp4")
+                }) {
+                    add("he-aac,he-aac-mp4", 64)
+                }
+            case .flac, .any:
+                break
+            }
+            if preset == .high320, codecPreference == .any,
+               !nonLossless.contains(where: { $0.bitrateInKbps >= 320 }) {
+                add("mp3", 320)
+            } else if preset == .low64, codecPreference == .any,
+                      !nonLossless.contains(where: { $0.bitrateInKbps <= 96 }) {
+                add("he-aac,he-aac-mp4", 64)
+            }
+        }
+        return specs
     }
 
     /// Complete 2-step direct stream resolution with MD5 signing (convenience overload)
@@ -958,7 +1118,10 @@ public actor YMNetworkClient {
     }
 
     /// GET /tracks/{trackId}/supplement
-    public func fetchTrackSupplement(trackId: String) async throws -> YMTrackSupplement {
+    public func fetchTrackSupplement(
+        trackId: String,
+        allowPeerFallback: Bool = true
+    ) async throws -> YMTrackSupplement {
         let numericId = OfflineTrackID.clean(trackId)
         do {
             return try await request(endpoint: "/tracks/\(Self.escapePath(trackId))/supplement")
@@ -966,6 +1129,11 @@ public actor YMNetworkClient {
             if let plain = await OfflineStorageStore.shared.loadLyrics(for: numericId)?.plain,
                !plain.isEmpty {
                 return YMTrackSupplement(id: numericId, lyrics: YMLyrics(lyrics: plain, fullLyrics: plain))
+            }
+            if allowPeerFallback,
+               let peerPlain = await peerLyricsFallback?(numericId, false),
+               !peerPlain.isEmpty {
+                return YMTrackSupplement(id: numericId, lyrics: YMLyrics(lyrics: peerPlain, fullLyrics: peerPlain))
             }
             throw error
         }
@@ -1000,7 +1168,10 @@ public actor YMNetworkClient {
     }
 
     /// Downloads raw LRC text for a track using HMAC-SHA256 signed endpoint.
-    public func fetchTrackLyricsRawLRC(trackId: String) async throws -> String? {
+    public func fetchTrackLyricsRawLRC(
+        trackId: String,
+        allowPeerFallback: Bool = true
+    ) async throws -> String? {
         let numericId = OfflineTrackID.clean(trackId)
         let timestamp = Int(Date().timeIntervalSince1970)
         let sign = YMAudioURLSigner.computeLyricsSign(trackId: numericId, timestamp: timestamp)
@@ -1072,8 +1243,13 @@ public actor YMNetworkClient {
             return parsed
         }
 
-        if let rawLRC = try await fetchTrackLyricsRawLRC(trackId: numericId),
+        if let rawLRC = try await fetchTrackLyricsRawLRC(trackId: numericId, allowPeerFallback: false),
            let parsed = cacheSyncedLyrics(rawLRC, for: numericId) {
+            return parsed
+        }
+
+        if let peerLRC = await peerLyricsFallback?(numericId, true),
+           let parsed = cacheSyncedLyrics(peerLRC, for: numericId) {
             return parsed
         }
 

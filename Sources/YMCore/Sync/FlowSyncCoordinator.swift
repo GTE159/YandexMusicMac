@@ -39,6 +39,7 @@ public struct FlowSyncCoordinatorConfig: Sendable {
     public let seekThrottleSeconds: TimeInterval
     public let seekLockDurationSeconds: TimeInterval
     public let volumeThrottleSeconds: TimeInterval
+    public let volumeLockDurationSeconds: TimeInterval
     public let shortDisconnectGraceSeconds: TimeInterval
     public let handoffTimeoutMs: Int
     public let inactivityMinuteScaleSeconds: TimeInterval
@@ -50,7 +51,8 @@ public struct FlowSyncCoordinatorConfig: Sendable {
         seekThrottleSeconds: TimeInterval = 0.150,
         seekLockDurationSeconds: TimeInterval = 0.700,
         volumeThrottleSeconds: TimeInterval = 0.100,
-        shortDisconnectGraceSeconds: TimeInterval = 15.0,
+        volumeLockDurationSeconds: TimeInterval = 0.600,
+        shortDisconnectGraceSeconds: TimeInterval = 45.0,
         handoffTimeoutMs: Int = 18000,
         inactivityMinuteScaleSeconds: TimeInterval = 60.0,
         handoffCooldownMs: Int = 2500
@@ -60,6 +62,7 @@ public struct FlowSyncCoordinatorConfig: Sendable {
         self.seekThrottleSeconds = seekThrottleSeconds
         self.seekLockDurationSeconds = seekLockDurationSeconds
         self.volumeThrottleSeconds = volumeThrottleSeconds
+        self.volumeLockDurationSeconds = volumeLockDurationSeconds
         self.shortDisconnectGraceSeconds = shortDisconnectGraceSeconds
         self.handoffTimeoutMs = handoffTimeoutMs
         self.inactivityMinuteScaleSeconds = inactivityMinuteScaleSeconds
@@ -89,6 +92,7 @@ public final class FlowSyncCoordinator {
         static let pauseOnRemoteLostMinutes = "flowsync_pause_on_remote_lost_minutes"
         static let preferredHeadphoneMac = "flowsync_preferred_headphone_mac"
         static let preferredHeadphoneName = "flowsync_preferred_headphone_name"
+        static let transportMode = "flowsync_transport_mode"
     }
 
     // MARK: - Persistent Settings
@@ -134,12 +138,25 @@ public final class FlowSyncCoordinator {
         }
     }
 
+    public var transportMode: FlowSyncTransportMode {
+        didSet {
+            defaults.set(transportMode.rawValue, forKey: DefaultsKey.transportMode)
+            if let composite = transport as? CompositeFlowSyncTransport {
+                let mode = transportMode
+                Task { await composite.setTransportMode(mode) }
+            }
+        }
+    }
+
     // MARK: - Observable State
 
     public private(set) var localDeviceId: String = ""
     public private(set) var activeOwnerId: String = ""
     public private(set) var transportState: FlowSyncTransportState = .stopped
+    public private(set) var activeChannel: FlowSyncChannelKind = .none
+    public private(set) var bleStatus: FlowSyncBleServerStatus = .stopped
     public private(set) var connectedPeer: ConnectedPeerInfo?
+    public private(set) var lastKnownPeer: PairedPeerRecord?
     public private(set) var pairedPeers: [PairedPeerRecord] = []
     public private(set) var pairingSession: PairingSession?
     public private(set) var pairingRemainingSeconds: Int = 0
@@ -151,8 +168,10 @@ public final class FlowSyncCoordinator {
     public private(set) var pairedAudioDevices: [BluetoothDeviceSnapshot] = []
     public private(set) var sharedAudioPool: [SharedAudioDeviceDTO] = []
     public private(set) var isPeerTemporarilyDisconnected: Bool = false
+    public private(set) var isPeerSleeping: Bool = false
     public private(set) var currentWaveVibe: String = YMWaveVibePreset.defaultWave.rawValue
     public private(set) var seekLockUntilUptime: TimeInterval = 0
+    public private(set) var volumeLockUntilUptime: TimeInterval = 0
 
     public var isLocalOwner: Bool {
         localDeviceId.isEmpty || activeOwnerId == localDeviceId
@@ -166,6 +185,7 @@ public final class FlowSyncCoordinator {
 
     private let transport: any FlowSyncTransport
     private let security: FlowSyncSecurity
+    public let assetManager = FlowSyncAssetManager()
     private let bluetoothController: MacBluetoothHandoffController
     private let audioEngine: AudioPlayerEngine
     private let rotorService: RotorService
@@ -184,7 +204,11 @@ public final class FlowSyncCoordinator {
     private var localOwnerUid: String?
     private var remoteAudioDevices: [SharedAudioDeviceDTO] = []
     private var syncActivityToken: NSObjectProtocol?
+    private var playbackSleepActivityToken: NSObjectProtocol?
+    private var playbackSleepGraceTask: Task<Void, Never>?
+    private var lastPlaybackOrCommandUptime: TimeInterval = 0
     private var awaitingReconnectResolution: Bool = false
+    private var reconnectResolutionTimeoutTask: Task<Void, Never>?
 
     // Clock-skew-safe remote interpolation anchor
     private var remoteAnchorPositionMs: Int64 = 0
@@ -285,7 +309,17 @@ public final class FlowSyncCoordinator {
         if let transport {
             self.transport = transport
         } else {
-            self.transport = FlowSyncServer(security: security)
+            self.transport = CompositeFlowSyncTransport(
+                lanTransport: FlowSyncServer(security: security),
+                bleTransport: FlowSyncBleServer(security: security)
+            )
+        }
+
+        if let modeRaw = defaults.string(forKey: DefaultsKey.transportMode),
+           let mode = FlowSyncTransportMode(rawValue: modeRaw) {
+            self.transportMode = mode
+        } else {
+            self.transportMode = .auto
         }
 
         if defaults.object(forKey: DefaultsKey.isEnabled) != nil {
@@ -344,22 +378,36 @@ public final class FlowSyncCoordinator {
         }
         await refreshSystemInfo()
 
-        if let server = transport as? FlowSyncServer {
-            await server.setSnapshotProvider { [weak self] in
-                guard let self else {
-                    return PlaybackStateSnapshot.empty(ownerId: "")
-                }
-                return await self.buildCurrentSnapshot(includeQueueWindow: true)
+        let canToggle = await bluetoothController.canToggleBluetoothPower
+        let caps = FlowSyncCapabilities(
+            supportsBtHandoff: true,
+            canToggleBluetoothPower: canToggle,
+            supportsWol: true,
+            supportsLossless: true,
+            supportsBleTransport: true,
+            supportsAssetTransfer: true
+        )
+        let snapshotProvider: @Sendable () async -> PlaybackStateSnapshot = { [weak self] in
+            guard let self else {
+                return PlaybackStateSnapshot.empty(ownerId: "")
             }
-            let canToggle = await bluetoothController.canToggleBluetoothPower
-            await server.updateCapabilities(FlowSyncCapabilities(
-                supportsBtHandoff: true,
-                canToggleBluetoothPower: canToggle,
-                supportsWol: true,
-                supportsLossless: true
-            ))
+            return await self.buildCurrentSnapshot(includeQueueWindow: true)
         }
 
+        if let composite = transport as? CompositeFlowSyncTransport {
+            await composite.setSnapshotProvider(snapshotProvider)
+            await composite.updateCapabilities(caps)
+            await composite.setTransportMode(transportMode)
+            await bluetoothController.setBleSyncActiveProvider { [weak composite] in
+                guard let composite else { return false }
+                return await composite.hasActiveBleConnection
+            }
+        } else if let server = transport as? FlowSyncServer {
+            await server.setSnapshotProvider(snapshotProvider)
+            await server.updateCapabilities(caps)
+        }
+
+        await setupAssetTransferHooks()
         startListeningTransportEvents()
         startHeartbeatLoop()
 
@@ -369,6 +417,237 @@ public final class FlowSyncCoordinator {
             lastErrorMessage = error.localizedDescription
             transportState = .failed(error.localizedDescription)
         }
+    }
+
+    private func setupAssetTransferHooks() async {
+        await assetManager.setRequestSender { [weak self] req in
+            guard let self else { return false }
+            let peerId = await MainActor.run {
+                self.handoffState.isInProgress ? nil : self.connectedPeer?.peerId
+            }
+            guard let peerId else { return false }
+            do {
+                try await self.sendEnvelope(payload: .assetRequest(req), to: peerId)
+                return true
+            } catch {
+                return false
+            }
+        }
+
+        ImagePipeline.shared.peerCoverFallback = { [weak self] coverUri in
+            guard let self else { return nil }
+            let info = await MainActor.run { () -> (supported: Bool, trackId: String, preferL2cap: Bool) in
+                let supported = self.connectedPeer?.capabilities?.supportsAssetTransfer == true
+                let trackId = self.lastRemoteSnapshot?.currentTrack?.id ?? "cover"
+                let preferL2cap = self.activeChannel == .ble && (self.connectedPeer?.capabilities?.bleL2capPsm ?? 0) > 0
+                return (supported, trackId, preferL2cap)
+            }
+            guard info.supported else { return nil }
+            return await self.assetManager.fetchCoverFromPeer(
+                trackId: info.trackId,
+                coverUri: coverUri,
+                preferL2cap: info.preferL2cap
+            )
+        }
+
+        await YMNetworkClient.shared.setPeerLyricsFallback { [weak self] cleanTrackId, wantLrc in
+            guard let self else { return nil }
+            let info = await MainActor.run { () -> (supported: Bool, preferL2cap: Bool) in
+                let supported = self.connectedPeer?.capabilities?.supportsAssetTransfer == true
+                let preferL2cap = self.activeChannel == .ble && (self.connectedPeer?.capabilities?.bleL2capPsm ?? 0) > 0
+                return (supported, preferL2cap)
+            }
+            guard info.supported else { return nil }
+            return await self.assetManager.fetchLyricsFromPeer(
+                trackId: cleanTrackId,
+                wantLrc: wantLrc,
+                preferL2cap: info.preferL2cap
+            )
+        }
+    }
+
+    private func handleIncomingAssetRequest(_ request: AssetRequestPayload, from peerId: String) async {
+        if handoffState.isInProgress {
+            try? await sendEnvelope(
+                payload: .assetResponse(
+                    AssetResponsePayload(
+                        requestId: request.requestId,
+                        kind: request.kind,
+                        trackId: request.trackId,
+                        coverUri: request.coverUri,
+                        found: false,
+                        errorReason: "BUSY_HANDOFF"
+                    )
+                ),
+                to: peerId
+            )
+            return
+        }
+
+        let composite = transport as? CompositeFlowSyncTransport
+        let channel = activeChannel
+
+        if request.kind == .lyricsLrc || request.kind == .lyricsPlain {
+            guard let text = await assetManager.prepareLyricsForRequest(request), !text.isEmpty else {
+                try? await sendEnvelope(
+                    payload: .assetResponse(
+                        AssetResponsePayload(
+                            requestId: request.requestId,
+                            kind: request.kind,
+                            trackId: request.trackId,
+                            coverUri: request.coverUri,
+                            found: false,
+                            errorReason: "NOT_FOUND"
+                        )
+                    ),
+                    to: peerId
+                )
+                return
+            }
+
+            let utf8Data = Data(text.utf8)
+            if channel == .ble, utf8Data.count > 16 * 1024, request.preferL2cap, let composite {
+                let meta = L2capAssetMeta(
+                    requestId: request.requestId,
+                    kind: request.kind,
+                    trackId: request.trackId,
+                    coverUri: request.coverUri,
+                    mimeType: "text/plain; charset=utf-8"
+                )
+                if (try? await composite.sendAssetViaL2cap(peerId: peerId, meta: meta, rawBytes: utf8Data)) == true {
+                    try? await sendEnvelope(
+                        payload: .assetResponse(
+                            AssetResponsePayload(
+                                requestId: request.requestId,
+                                kind: request.kind,
+                                trackId: request.trackId,
+                                coverUri: request.coverUri,
+                                found: true,
+                                deliveredViaL2cap: true,
+                                mimeType: "text/plain; charset=utf-8"
+                            )
+                        ),
+                        to: peerId
+                    )
+                    return
+                }
+            }
+
+            try? await sendEnvelope(
+                payload: .assetResponse(
+                    AssetResponsePayload(
+                        requestId: request.requestId,
+                        kind: request.kind,
+                        trackId: request.trackId,
+                        coverUri: request.coverUri,
+                        found: true,
+                        deliveredViaL2cap: false,
+                        mimeType: "text/plain; charset=utf-8",
+                        textContent: text
+                    )
+                ),
+                to: peerId
+            )
+            return
+        }
+
+        // Cover / CoverThumb
+        let tryL2cap = (channel == .ble && request.preferL2cap && composite != nil)
+        if tryL2cap, let composite {
+            if let prepared = await assetManager.prepareCoverForRequest(request, isBleWithoutL2cap: false) {
+                let meta = L2capAssetMeta(
+                    requestId: request.requestId,
+                    kind: request.kind,
+                    trackId: request.trackId,
+                    coverUri: request.coverUri,
+                    mimeType: prepared.mimeType
+                )
+                if (try? await composite.sendAssetViaL2cap(peerId: peerId, meta: meta, rawBytes: prepared.jpegData)) == true {
+                    try? await sendEnvelope(
+                        payload: .assetResponse(
+                            AssetResponsePayload(
+                                requestId: request.requestId,
+                                kind: request.kind,
+                                trackId: request.trackId,
+                                coverUri: request.coverUri,
+                                found: true,
+                                deliveredViaL2cap: true,
+                                mimeType: prepared.mimeType
+                            )
+                        ),
+                        to: peerId
+                    )
+                    return
+                }
+            }
+            // Fallback to 192px <= 14 KB over BLE GATT if L2CAP is not open
+            if let gattPrepared = await assetManager.prepareCoverForRequest(request, isBleWithoutL2cap: true) {
+                try? await sendEnvelope(
+                    payload: .assetResponse(
+                        AssetResponsePayload(
+                            requestId: request.requestId,
+                            kind: request.kind,
+                            trackId: request.trackId,
+                            coverUri: request.coverUri,
+                            found: true,
+                            deliveredViaL2cap: false,
+                            mimeType: gattPrepared.mimeType,
+                            dataBase64: gattPrepared.jpegData.base64EncodedString()
+                        )
+                    ),
+                    to: peerId
+                )
+                return
+            }
+            try? await sendEnvelope(
+                payload: .assetResponse(
+                    AssetResponsePayload(
+                        requestId: request.requestId,
+                        kind: request.kind,
+                        trackId: request.trackId,
+                        coverUri: request.coverUri,
+                        found: false,
+                        errorReason: "NOT_FOUND"
+                    )
+                ),
+                to: peerId
+            )
+            return
+        }
+
+        let isBleFallback = (channel == .ble)
+        guard let prepared = await assetManager.prepareCoverForRequest(request, isBleWithoutL2cap: isBleFallback) else {
+            try? await sendEnvelope(
+                payload: .assetResponse(
+                    AssetResponsePayload(
+                        requestId: request.requestId,
+                        kind: request.kind,
+                        trackId: request.trackId,
+                        coverUri: request.coverUri,
+                        found: false,
+                        errorReason: "NOT_FOUND"
+                    )
+                ),
+                to: peerId
+            )
+            return
+        }
+
+        try? await sendEnvelope(
+            payload: .assetResponse(
+                AssetResponsePayload(
+                    requestId: request.requestId,
+                    kind: request.kind,
+                    trackId: request.trackId,
+                    coverUri: request.coverUri,
+                    found: true,
+                    deliveredViaL2cap: false,
+                    mimeType: prepared.mimeType,
+                    dataBase64: prepared.jpegData.base64EncodedString()
+                )
+            ),
+            to: peerId
+        )
     }
 
     public func stop() async {
@@ -387,6 +666,11 @@ public final class FlowSyncCoordinator {
         disconnectGraceTask = nil
         remoteInactivityTask?.cancel()
         remoteInactivityTask = nil
+        reconnectResolutionTimeoutTask?.cancel()
+        reconnectResolutionTimeoutTask = nil
+        awaitingReconnectResolution = false
+        playbackSleepGraceTask?.cancel()
+        playbackSleepGraceTask = nil
         seekThrottleFlushTask?.cancel()
         seekThrottleFlushTask = nil
         pendingThrottledSeekCommand = nil
@@ -405,14 +689,26 @@ public final class FlowSyncCoordinator {
         }
 
         await transport.stop()
+        releasePlaybackSleepActivityIfNeeded()
         releaseAppNapActivityIfNeeded()
         transportState = .stopped
+        activeChannel = .none
         connectedPeer = nil
+        isPeerSleeping = false
+        remoteAudioDevices = []
+        rebuildSharedAudioPool()
     }
 
     public func updateAuthContext(ownerUid: String?) async {
+        let changed = self.localOwnerUid != ownerUid
         self.localOwnerUid = ownerUid
-        if let server = transport as? FlowSyncServer {
+        if changed {
+            remoteAudioDevices = []
+            rebuildSharedAudioPool()
+        }
+        if let composite = transport as? CompositeFlowSyncTransport {
+            await composite.updateLocalContext(ownerUid: ownerUid)
+        } else if let server = transport as? FlowSyncServer {
             await server.updateLocalContext(ownerUid: ownerUid)
         }
         if let ownerUid, !ownerUid.isEmpty {
@@ -425,14 +721,17 @@ public final class FlowSyncCoordinator {
 
     public func refreshSystemInfo() async {
         pairedPeers = await security.pairedPeers()
+        if let connected = connectedPeer,
+           let matched = pairedPeers.first(where: { $0.peerDeviceId == connected.peerId }) {
+            lastKnownPeer = matched
+        } else {
+            lastKnownPeer = pairedPeers.first
+        }
+        isPeerSleeping = (connectedPeer == nil && !pairedPeers.isEmpty)
         canToggleBluetoothPower = await bluetoothController.canToggleBluetoothPower
         pairedAudioDevices = await bluetoothController.pairedAudioDevices()
         rebuildSharedAudioPool()
-        if isStarted && !pairedPeers.isEmpty {
-            beginAppNapActivityIfNeeded()
-        } else if !isStarted || pairedPeers.isEmpty {
-            releaseAppNapActivityIfNeeded()
-        }
+        updatePowerAssertions()
     }
 
     // MARK: - Pairing Controls
@@ -473,8 +772,14 @@ public final class FlowSyncCoordinator {
         try? await security.removePeer(deviceId: deviceId)
         pairedPeers = await security.pairedPeers()
         if pairedPeers.isEmpty {
-            releaseAppNapActivityIfNeeded()
+            remoteAudioDevices = []
+            lastKnownPeer = nil
+            isPeerSleeping = false
+            rebuildSharedAudioPool()
+        } else if lastKnownPeer?.peerDeviceId == deviceId {
+            lastKnownPeer = pairedPeers.first
         }
+        updatePowerAssertions()
         if connectedPeer?.peerId == deviceId {
             await transport.disconnectPeer(deviceId, code: FlowSyncConstants.closeCodeUnauthorized, reason: "UNPAIRED")
         }
@@ -498,8 +803,13 @@ public final class FlowSyncCoordinator {
         }
         guard isLocalOwner else { return }
         guard !handoffState.isInProgress else { return }
+        await (transport as? CompositeFlowSyncTransport)?.closeL2capChannels()
 
+        awaitingReconnectResolution = false
+        reconnectResolutionTimeoutTask?.cancel()
+        reconnectResolutionTimeoutTask = nil
         lastErrorMessage = nil
+        markPlaybackOrCommandActivity()
 
         let resolvedBTDevice: BluetoothDeviceSnapshot?
         if let explicitMac = headphoneMac {
@@ -568,8 +878,13 @@ public final class FlowSyncCoordinator {
         }
         guard isRemoteControlled else { return }
         guard !handoffState.isInProgress else { return }
+        await (transport as? CompositeFlowSyncTransport)?.closeL2capChannels()
 
+        awaitingReconnectResolution = false
+        reconnectResolutionTimeoutTask?.cancel()
+        reconnectResolutionTimeoutTask = nil
         lastErrorMessage = nil
+        markPlaybackOrCommandActivity()
         let previousOwner = activeOwnerId
         let remoteBTName = (lastRemoteSnapshot?.audioOutputInfo.transport == .bluetooth)
             ? lastRemoteSnapshot?.audioOutputInfo.deviceName
@@ -647,11 +962,12 @@ public final class FlowSyncCoordinator {
                     duration: Double(remoteAnchorDurationMs) / 1000.0
                 )
             }
+            let seekThrottle = activeChannel == .ble ? max(config.seekThrottleSeconds, 0.250) : config.seekThrottleSeconds
             let elapsed = now - lastSeekSentUptime
-            if elapsed < config.seekThrottleSeconds {
+            if elapsed < seekThrottle {
                 pendingThrottledSeekCommand = command
                 if seekThrottleFlushTask == nil {
-                    let waitMs = max(10, Int(((config.seekThrottleSeconds - elapsed) * 1000.0).rounded(.up)))
+                    let waitMs = max(10, Int(((seekThrottle - elapsed) * 1000.0).rounded(.up)))
                     seekThrottleFlushTask = Task { @MainActor [weak self] in
                         try? await Task.sleep(for: .milliseconds(waitMs))
                         guard let self, !Task.isCancelled else { return }
@@ -670,8 +986,10 @@ public final class FlowSyncCoordinator {
             seekLockUntilUptime = now + config.seekLockDurationSeconds
 
         case .setVolume, .adjustVolume:
+            volumeLockUntilUptime = now + config.volumeLockDurationSeconds
+            let volumeThrottle = activeChannel == .ble ? max(config.volumeThrottleSeconds, 0.150) : config.volumeThrottleSeconds
             let elapsed = now - lastVolumeSentUptime
-            if elapsed < config.volumeThrottleSeconds {
+            if elapsed < volumeThrottle {
                 if command.action == .adjustVolume,
                    let pending = pendingThrottledVolumeCommand,
                    pending.action == .adjustVolume {
@@ -682,7 +1000,7 @@ public final class FlowSyncCoordinator {
                     pendingThrottledVolumeCommand = command
                 }
                 if volumeThrottleFlushTask == nil {
-                    let waitMs = max(10, Int(((config.volumeThrottleSeconds - elapsed) * 1000.0).rounded(.up)))
+                    let waitMs = max(10, Int(((volumeThrottle - elapsed) * 1000.0).rounded(.up)))
                     volumeThrottleFlushTask = Task { @MainActor [weak self] in
                         try? await Task.sleep(for: .milliseconds(waitMs))
                         guard let self, !Task.isCancelled else { return }
@@ -752,7 +1070,10 @@ public final class FlowSyncCoordinator {
         if localSnapshot.isPlaying && remoteSnapshot.isPlaying {
             let localPlayAt = localSnapshot.lastPlayActionAtMs ?? 0
             let remotePlayAt = remoteSnapshot.lastPlayActionAtMs ?? 0
-            return remotePlayAt > localPlayAt ? remoteDeviceId : localDeviceId
+            if localPlayAt != remotePlayAt {
+                return remotePlayAt > localPlayAt ? remoteDeviceId : localDeviceId
+            }
+            return localDeviceId <= remoteDeviceId ? localDeviceId : remoteDeviceId
         }
         if remoteSnapshot.isPlaying && !localSnapshot.isPlaying {
             return remoteDeviceId
@@ -762,10 +1083,15 @@ public final class FlowSyncCoordinator {
         }
         let localPlayAt = localSnapshot.lastPlayActionAtMs ?? 0
         let remotePlayAt = remoteSnapshot.lastPlayActionAtMs ?? 0
-        if remotePlayAt > localPlayAt {
-            return remoteDeviceId
+        if localPlayAt != remotePlayAt {
+            return remotePlayAt > localPlayAt ? remoteDeviceId : localDeviceId
         }
-        return localSnapshot.activeOwnerId.isEmpty ? localDeviceId : localSnapshot.activeOwnerId
+        let localHasTrack = localSnapshot.currentTrack != nil
+        let remoteHasTrack = remoteSnapshot.currentTrack != nil
+        if localHasTrack != remoteHasTrack {
+            return localHasTrack ? localDeviceId : remoteDeviceId
+        }
+        return localDeviceId <= remoteDeviceId ? localDeviceId : remoteDeviceId
     }
 
     /// Computes clock-skew-safe interpolated position using monotonic `systemUptime` + `rttMs / 2`.
@@ -804,18 +1130,37 @@ public final class FlowSyncCoordinator {
         case .stateChanged(let state):
             self.transportState = state
 
+        case .activeChannelChanged(_, let channel):
+            self.activeChannel = channel
+
+        case .bleStatusChanged(let status):
+            self.bleStatus = status
+
+        case .l2capAssetReceived(_, let meta, let data):
+            await assetManager.handleIncomingL2capAsset(meta: meta, data: data)
+
+        case .l2capAssetFailed(_, let requestId, let reason):
+            await assetManager.handleIncomingL2capError(requestId: requestId, reason: reason)
+
         case .peerConnected(let peerId, let peerName, let capabilities):
             disconnectGraceTask?.cancel()
             disconnectGraceTask = nil
             remoteInactivityTask?.cancel()
             remoteInactivityTask = nil
             isPeerTemporarilyDisconnected = false
+            isPeerSleeping = false
             awaitingReconnectResolution = true
+            reconnectResolutionTimeoutTask?.cancel()
+            reconnectResolutionTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(3))
+                guard let self, !Task.isCancelled else { return }
+                self.awaitingReconnectResolution = false
+                self.reconnectResolutionTimeoutTask = nil
+            }
             revisionGuard.reset(to: 0)
             lastPublishedQueueVersion = -1
             lastPublishedQueueWindowRange = nil
             lastPublishedQueueTotalCount = -1
-            beginAppNapActivityIfNeeded()
             connectedPeer = ConnectedPeerInfo(peerId: peerId, peerName: peerName, capabilities: capabilities)
             pairedPeers = await security.pairedPeers()
             await refreshSystemInfo()
@@ -846,7 +1191,7 @@ public final class FlowSyncCoordinator {
         isPeerTemporarilyDisconnected = true
         disconnectGraceTask?.cancel()
 
-        // Short drops < 15s are ignored without disturbing playback or state.
+        // Short drops < graceSeconds are ignored without disturbing playback or state.
         let graceSeconds = config.shortDisconnectGraceSeconds
         disconnectGraceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(graceSeconds))
@@ -854,12 +1199,12 @@ public final class FlowSyncCoordinator {
 
             self.connectedPeer = nil
             self.isPeerTemporarilyDisconnected = false
+            self.isPeerSleeping = !self.pairedPeers.isEmpty
             self.pendingPeerAudioOutputAfterHandoff = nil
-            if !self.isStarted || self.pairedPeers.isEmpty {
-                self.releaseAppNapActivityIfNeeded()
-            }
-            self.remoteAudioDevices = []
-            self.rebuildSharedAudioPool()
+            self.awaitingReconnectResolution = false
+            self.reconnectResolutionTimeoutTask?.cancel()
+            self.reconnectResolutionTimeoutTask = nil
+            self.updatePowerAssertions()
 
             if self.handoffState.isInProgress {
                 let restoreId = self.pendingIncomingHandoff?.previousOwnerId ?? self.localDeviceId
@@ -960,6 +1305,14 @@ public final class FlowSyncCoordinator {
         case .error(let err):
             lastErrorMessage = err.message
 
+        case .assetRequest(let req):
+            Task { @MainActor [weak self] in
+                await self?.handleIncomingAssetRequest(req, from: peerId)
+            }
+
+        case .assetResponse(let resp):
+            await assetManager.handleIncomingAssetResponse(resp)
+
         case .ping, .pong, .pairRequest, .pairConfirm, .authChallenge, .authResponse, .authOk:
             break
         }
@@ -977,6 +1330,8 @@ public final class FlowSyncCoordinator {
 
         if awaitingReconnectResolution {
             awaitingReconnectResolution = false
+            reconnectResolutionTimeoutTask?.cancel()
+            reconnectResolutionTimeoutTask = nil
             let localSnap = await buildCurrentSnapshot(includeQueueWindow: false)
             let winner = Self.resolveReconnectOwner(
                 localSnapshot: localSnap,
@@ -1041,9 +1396,26 @@ public final class FlowSyncCoordinator {
             effectiveSnapshot = snapshot
         }
 
+        let prevTrackId = lastRemoteSnapshot?.currentTrack.map { OfflineTrackID.clean($0.id) }
         lastRemoteSnapshot = effectiveSnapshot
+        let nextTrack = effectiveSnapshot.currentTrack
+        let nextTrackId = nextTrack.map { OfflineTrackID.clean($0.id) }
+        if prevTrackId != nextTrackId {
+            Task { [weak self] in
+                await self?.assetManager.cancelStaleCoverRequests(exceptTrackId: nextTrackId)
+            }
+            if isRemoteControlled,
+               let coverUri = nextTrack?.coverUri,
+               !coverUri.isEmpty,
+               ImagePipeline.shared.cachedImage(for: coverUri, size: .artwork) == nil {
+                Task {
+                    _ = await ImagePipeline.shared.image(for: coverUri, size: .artwork)
+                }
+            }
+        }
         let now = uptimeProvider()
         let isSeekLocked = now < seekLockUntilUptime
+        let isVolumeLocked = now < volumeLockUntilUptime
 
         let compensatedMs = Self.computeCompensatedPositionMs(
             snapshotPositionMs: effectiveSnapshot.positionMs,
@@ -1063,7 +1435,8 @@ public final class FlowSyncCoordinator {
         audioEngine.applyRemoteSnapshot(
             effectiveSnapshot,
             interpolatedPositionSeconds: effectiveSeconds,
-            preserveSeekPosition: isSeekLocked
+            preserveSeekPosition: isSeekLocked,
+            preserveVolume: isVolumeLocked
         )
 
         if let rotor = effectiveSnapshot.rotorState {
@@ -1090,6 +1463,8 @@ public final class FlowSyncCoordinator {
             )
             return
         }
+
+        markPlaybackOrCommandActivity()
 
         switch command.action {
         case .play:
@@ -1183,6 +1558,11 @@ public final class FlowSyncCoordinator {
     // MARK: - Transactional Hand-off Handlers
 
     private func handleHandoffPrepare(_ prepare: HandoffPreparePayload, from peerId: String) async {
+        await (transport as? CompositeFlowSyncTransport)?.closeL2capChannels()
+        awaitingReconnectResolution = false
+        reconnectResolutionTimeoutTask?.cancel()
+        reconnectResolutionTimeoutTask = nil
+        markPlaybackOrCommandActivity()
         // Case 1: Mac is Target (Android -> Mac)
         if prepare.targetOwnerId == localDeviceId {
             let previousOwner = prepare.snapshot?.activeOwnerId ?? peerId
@@ -1341,6 +1721,10 @@ public final class FlowSyncCoordinator {
 
     private func handleHandoffReady(_ ready: HandoffReadyPayload, from peerId: String) async {
         guard let outgoing = pendingOutgoingHandoff else { return }
+        awaitingReconnectResolution = false
+        reconnectResolutionTimeoutTask?.cancel()
+        reconnectResolutionTimeoutTask = nil
+        markPlaybackOrCommandActivity()
 
         guard ready.ready else {
             handoffTimeoutTask?.cancel()
@@ -1513,6 +1897,10 @@ public final class FlowSyncCoordinator {
 
     private func handleHandoffCommit(_ commit: HandoffCommitPayload, from peerId: String) async {
         handoffTimeoutTask?.cancel()
+        awaitingReconnectResolution = false
+        reconnectResolutionTimeoutTask?.cancel()
+        reconnectResolutionTimeoutTask = nil
+        markPlaybackOrCommandActivity()
 
         // Case 1: Mac becomes Owner (Android -> Mac)
         if commit.newOwnerId == localDeviceId {
@@ -1637,6 +2025,7 @@ public final class FlowSyncCoordinator {
         _ = await bluetoothController.restoreBluetoothAfterAbort(autoManageBluetooth: autoManageBluetooth)
         handoffState = .failed(reason: abort.reason, message: abort.message ?? abort.reason.rawValue)
         lastErrorMessage = abort.message ?? abort.reason.rawValue
+        updatePowerAssertions()
     }
 
     private func abortIncomingPreparation(
@@ -1654,6 +2043,7 @@ public final class FlowSyncCoordinator {
         _ = await bluetoothController.restoreBluetoothAfterAbort(autoManageBluetooth: autoManageBluetooth)
         handoffState = .failed(reason: reason, message: message)
         lastErrorMessage = message
+        updatePowerAssertions()
 
         if let notifyPeerId {
             let abortPayload = HandoffAbortPayload(reason: reason, restoreOwnerId: restoreOwnerId, message: message)
@@ -1680,16 +2070,27 @@ public final class FlowSyncCoordinator {
 
     // MARK: - Heartbeat & Interpolation Loops
 
+    private func isBleNonCriticalTrafficPausedForHandoff() -> Bool {
+        guard activeChannel == .ble else { return false }
+        if handoffState.isInProgress { return true }
+        return lastBtHandoffCompletedUptime > 0 && (uptimeProvider() - lastBtHandoffCompletedUptime) < 1.0
+    }
+
     private func startHeartbeatLoop() {
         heartbeatTask?.cancel()
-        let interval = config.heartbeatIntervalSeconds
-        guard interval > 0 else { return }
+        let baseInterval = config.heartbeatIntervalSeconds
+        guard baseInterval > 0 else { return }
 
         heartbeatTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
+                guard let self else { break }
+                let interval = self.activeChannel == .ble ? max(baseInterval, 5.0) : baseInterval
                 try? await Task.sleep(for: .seconds(interval))
-                guard let self, !Task.isCancelled else { break }
-                if self.isLocalOwner, self.audioEngine.isPlaying, self.connectedPeer != nil {
+                guard !Task.isCancelled else { break }
+                if self.isLocalOwner,
+                   self.audioEngine.isPlaying,
+                   self.connectedPeer != nil,
+                   !self.isBleNonCriticalTrafficPausedForHandoff() {
                     await self.broadcastStateIfOwner(includeQueueWindow: false)
                 }
             }
@@ -1738,9 +2139,17 @@ public final class FlowSyncCoordinator {
         }
         audioEngine.onLocalStateChanged = { [weak self] in
             guard let self else { return }
+            if self.audioEngine.isPlaying {
+                self.markPlaybackOrCommandActivity()
+            } else {
+                self.updatePowerAssertions()
+            }
             Task { @MainActor in
                 await self.broadcastStateIfOwner(includeQueueWindow: false)
             }
+        }
+        audioEngine.onPlaybackActivityChanged = { [weak self] _ in
+            self?.markPlaybackOrCommandActivity()
         }
         savedWaveStore.onPresetsMutated = { [weak self] in
             guard let self, let peer = self.connectedPeer else { return }
@@ -1749,6 +2158,15 @@ public final class FlowSyncCoordinator {
             }
         }
         #if canImport(AppKit)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.handleSystemDidWake()
+            }
+        }
         NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeOcclusionStateNotification,
             object: nil,
@@ -1775,13 +2193,87 @@ public final class FlowSyncCoordinator {
         #endif
     }
 
-    // MARK: - App Nap Activity Guard (Space / Background Sync)
+    // MARK: - App Nap & Sleep Power Assertions
+
+    private static let playbackSleepGraceSeconds: TimeInterval = 45.0
+
+    private func handleSystemDidWake() async {
+        guard isEnabled else { return }
+        if !isStarted {
+            await start()
+            return
+        }
+        let needsRestart: Bool
+        switch transportState {
+        case .failed, .stopped:
+            needsRestart = true
+        case .starting, .listening, .connected:
+            needsRestart = false
+        }
+        if needsRestart {
+            await transport.stop()
+            do {
+                try await transport.start()
+            } catch {
+                lastErrorMessage = error.localizedDescription
+                transportState = .failed(error.localizedDescription)
+            }
+        } else if let composite = transport as? CompositeFlowSyncTransport {
+            await composite.ensureBonjourRefreshed()
+        } else if let server = transport as? FlowSyncServer {
+            await server.ensureBonjourRefreshed()
+        }
+        updatePowerAssertions()
+    }
+
+    private func markPlaybackOrCommandActivity() {
+        lastPlaybackOrCommandUptime = uptimeProvider()
+        updatePowerAssertions()
+    }
+
+    private func updatePowerAssertions() {
+        if isStarted && !pairedPeers.isEmpty {
+            beginAppNapActivityIfNeeded()
+        } else {
+            releaseAppNapActivityIfNeeded()
+        }
+
+        let now = uptimeProvider()
+        let elapsedSinceActivity = lastPlaybackOrCommandUptime > 0 ? max(0, now - lastPlaybackOrCommandUptime) : .infinity
+        let withinGrace = elapsedSinceActivity < Self.playbackSleepGraceSeconds
+        let shouldPreventIdleSleep = isStarted && (
+            handoffState.isInProgress ||
+            (isLocalOwner && audioEngine.isPlaying) ||
+            withinGrace
+        )
+
+        if shouldPreventIdleSleep {
+            beginPlaybackSleepActivityIfNeeded()
+            if !handoffState.isInProgress && !(isLocalOwner && audioEngine.isPlaying) {
+                let remaining = max(0.5, Self.playbackSleepGraceSeconds - elapsedSinceActivity)
+                playbackSleepGraceTask?.cancel()
+                playbackSleepGraceTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(remaining))
+                    guard let self, !Task.isCancelled else { return }
+                    self.playbackSleepGraceTask = nil
+                    self.updatePowerAssertions()
+                }
+            } else {
+                playbackSleepGraceTask?.cancel()
+                playbackSleepGraceTask = nil
+            }
+        } else {
+            playbackSleepGraceTask?.cancel()
+            playbackSleepGraceTask = nil
+            releasePlaybackSleepActivityIfNeeded()
+        }
+    }
 
     private func beginAppNapActivityIfNeeded() {
         guard syncActivityToken == nil else { return }
         syncActivityToken = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-            reason: "FlowSync LAN playback & time synchronization"
+            reason: "FlowSync standby LAN listener & App Nap guard"
         )
     }
 
@@ -1792,9 +2284,25 @@ public final class FlowSyncCoordinator {
         }
     }
 
+    private func beginPlaybackSleepActivityIfNeeded() {
+        guard playbackSleepActivityToken == nil else { return }
+        playbackSleepActivityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.idleSystemSleepDisabled, .userInitiated, .latencyCritical],
+            reason: "FlowSync active playback, handoff, or remote command grace"
+        )
+    }
+
+    private func releasePlaybackSleepActivityIfNeeded() {
+        if let token = playbackSleepActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            playbackSleepActivityToken = nil
+        }
+    }
+
     // MARK: - Saved Waves Sync & Shared Audio Pool
 
     public func sendSavedWavesSnapshot(to peerId: String) async {
+        if isBleNonCriticalTrafficPausedForHandoff() { return }
         let resolvedUid: String? = localOwnerUid ?? (audioEngine === AudioPlayerEngine.shared ? nil : "")
         if let resolvedUid, resolvedUid.isEmpty {
             return
@@ -2067,11 +2575,15 @@ public final class FlowSyncCoordinator {
             return nearStart || nearEnd || !range.contains(clampedIdx)
         }()
         let shouldIncludeWindow = includeQueueWindow || (audioEngine.queueVersion != lastPublishedQueueVersion) || shiftedOutsideWindow
+        let winBack = activeChannel == .ble ? FlowSyncConstants.bleQueueWindowBack : FlowSyncConstants.queueWindowBack
+        let winAhead = activeChannel == .ble ? FlowSyncConstants.bleQueueWindowAhead : FlowSyncConstants.queueWindowAhead
         let snapshot = audioEngine.buildPlaybackSnapshot(
             ownerId: owner,
             likedTrackIds: likesService.likedTrackIds,
             rotorState: rotorDTO,
-            includeQueueWindow: shouldIncludeWindow
+            includeQueueWindow: shouldIncludeWindow,
+            queueWindowBack: winBack,
+            queueWindowAhead: winAhead
         )
         if shouldIncludeWindow {
             lastPublishedQueueVersion = audioEngine.queueVersion
@@ -2116,7 +2628,9 @@ public final class FlowSyncCoordinator {
             sentAtMs: epochMsProvider(),
             payload: payload
         )
-        if let server = transport as? FlowSyncServer {
+        if let composite = transport as? CompositeFlowSyncTransport {
+            await composite.updateStateRevision(stateRevision)
+        } else if let server = transport as? FlowSyncServer {
             await server.updateStateRevision(stateRevision)
         }
         try await transport.send(envelope, to: peerId)

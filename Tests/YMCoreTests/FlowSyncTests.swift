@@ -1307,6 +1307,12 @@ struct FlowSyncPhase2Tests {
         let localNewerSnap = PlaybackStateSnapshot(activeOwnerId: "mac", isPlaying: true, positionMs: 0, durationMs: 1000, playbackRate: 1, volume: 1, lastPlayActionAtMs: 3000)
         #expect(FlowSyncCoordinator.resolveReconnectOwner(localSnapshot: localNewerSnap, remoteSnapshot: remoteSnap, localDeviceId: "mac", remoteDeviceId: "and") == "mac")
 
+        // Deterministic tie-breaker when both play at same timestamp: min(localDeviceId, remoteDeviceId)
+        let tiedLocal = PlaybackStateSnapshot(activeOwnerId: "mac", isPlaying: true, positionMs: 0, durationMs: 1000, playbackRate: 1, volume: 1, lastPlayActionAtMs: 5000)
+        let tiedRemote = PlaybackStateSnapshot(activeOwnerId: "and", isPlaying: true, positionMs: 0, durationMs: 1000, playbackRate: 1, volume: 1, lastPlayActionAtMs: 5000)
+        #expect(FlowSyncCoordinator.resolveReconnectOwner(localSnapshot: tiedLocal, remoteSnapshot: tiedRemote, localDeviceId: "mac", remoteDeviceId: "and") == "and")
+        #expect(FlowSyncCoordinator.resolveReconnectOwner(localSnapshot: tiedRemote, remoteSnapshot: tiedLocal, localDeviceId: "and", remoteDeviceId: "mac") == "and")
+
         // 3. SeekLock 700ms protects local seek from incoming state_sync overwrite
         let clock = MutableClock()
         let harness = await makeHarness(clock: clock)
@@ -1843,6 +1849,80 @@ struct FlowSyncPhase2Tests {
             try await Task.sleep(for: .milliseconds(25))
         }
         #expect(sentReady == true)
+
+        await cleanupHarness(keychain: harness.keychain, suite: harness.defaultsSuite, coordinator: harness.coordinator, audioEngine: harness.audioEngine)
+    }
+
+    @Test("VolumeLock 600ms protects local remote volume from stale state_sync rollback")
+    @MainActor
+    func testVolumeLockProtectsFromStaleStateSync() async throws {
+        let clock = MutableClock()
+        let harness = await makeHarness(clock: clock)
+        defer { harness.audioEngine.cleanup() }
+
+        let peerId = "android-vol-peer"
+        await harness.transport.emit(.peerConnected(peerId: peerId, peerName: "Pixel 9", capabilities: nil))
+        try await Task.sleep(for: .milliseconds(20))
+
+        let initialSnap = PlaybackStateSnapshot(
+            activeOwnerId: peerId,
+            isPlaying: true,
+            positionMs: 10_000,
+            durationMs: 180_000,
+            playbackRate: 1.0,
+            volume: 0.4,
+            lastPlayActionAtMs: 5000,
+            currentTrack: SyncTrackDTO(id: "6001", title: "Vol Track", durationMs: 180_000)
+        )
+        await harness.transport.emit(.messageReceived(peerId: peerId, envelope: FlowSyncEnvelope(
+            senderId: peerId,
+            stateRevision: 1,
+            payload: .stateSync(initialSnap)
+        )))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(abs(harness.audioEngine.volume - 0.4) < 0.01)
+
+        // User changes volume to 0.85 -> volumeLockUntil = now + 0.6s
+        harness.audioEngine.volume = 0.85
+        #expect(abs(harness.audioEngine.volume - 0.85) < 0.01)
+
+        // Stale heartbeat with volume 0.4 arrives 0.2s later -> must NOT overwrite 0.85
+        clock.advance(seconds: 0.2)
+        let staleSnap = PlaybackStateSnapshot(
+            activeOwnerId: peerId,
+            isPlaying: true,
+            positionMs: 11_000,
+            durationMs: 180_000,
+            playbackRate: 1.0,
+            volume: 0.4,
+            currentTrack: SyncTrackDTO(id: "6001", title: "Vol Track", durationMs: 180_000)
+        )
+        await harness.transport.emit(.messageReceived(peerId: peerId, envelope: FlowSyncEnvelope(
+            senderId: peerId,
+            stateRevision: 2,
+            payload: .stateSync(staleSnap)
+        )))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(abs(harness.audioEngine.volume - 0.85) < 0.01)
+
+        // After 0.6s lock expires, incoming state_sync updates volume normally
+        clock.advance(seconds: 0.5)
+        let freshSnap = PlaybackStateSnapshot(
+            activeOwnerId: peerId,
+            isPlaying: true,
+            positionMs: 12_000,
+            durationMs: 180_000,
+            playbackRate: 1.0,
+            volume: 0.8,
+            currentTrack: SyncTrackDTO(id: "6001", title: "Vol Track", durationMs: 180_000)
+        )
+        await harness.transport.emit(.messageReceived(peerId: peerId, envelope: FlowSyncEnvelope(
+            senderId: peerId,
+            stateRevision: 3,
+            payload: .stateSync(freshSnap)
+        )))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(abs(harness.audioEngine.volume - 0.8) < 0.01)
 
         await cleanupHarness(keychain: harness.keychain, suite: harness.defaultsSuite, coordinator: harness.coordinator, audioEngine: harness.audioEngine)
     }

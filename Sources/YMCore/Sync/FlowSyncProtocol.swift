@@ -4,6 +4,7 @@ import Foundation
 
 public enum FlowSyncConstants {
     public static let protocolVersion: Int = 1
+    public static let defaultServerPort: UInt16 = 47821
     public static let serviceType: String = "_flowsync._tcp"
     public static let bonjourServiceType: String = "_flowsync._tcp."
     public static let pinTTLSeconds: TimeInterval = 120
@@ -14,6 +15,26 @@ public enum FlowSyncConstants {
     public static let closeCodeUnauthorized: UInt16 = 4001
     public static let closeCodeAccountMismatch: UInt16 = 4002
     public static let closeCodeAuthTimeout: UInt16 = 4003
+
+    // FlowSync v2 BLE GATT UUIDs
+    public static let bleServiceUUID: String = "F1050001-464C-4F57-5359-4E4356320000"
+    public static let bleRxCharacteristicUUID: String = "F1050002-464C-4F57-5359-4E4356320000"
+    public static let bleTxCharacteristicUUID: String = "F1050003-464C-4F57-5359-4E4356320000"
+    public static let bleInfoCharacteristicUUID: String = "F1050004-464C-4F57-5359-4E4356320000"
+    public static let bleQueueWindowBack: Int = 2
+    public static let bleQueueWindowAhead: Int = 10
+}
+
+public enum FlowSyncChannelKind: String, Codable, Sendable, CaseIterable {
+    case none
+    case lan
+    case ble
+}
+
+public enum FlowSyncTransportMode: String, Codable, Sendable, CaseIterable {
+    case auto
+    case lanOnly
+    case bleOnly
 }
 
 // MARK: - Message Envelope & Types
@@ -36,6 +57,8 @@ public enum FlowSyncMessageType: String, Codable, Sendable, CaseIterable {
     case pong = "pong"
     case ack = "ack"
     case error = "error"
+    case assetRequest = "asset_request"
+    case assetResponse = "asset_response"
 }
 
 public enum FlowSyncPayload: Sendable, Equatable {
@@ -56,6 +79,8 @@ public enum FlowSyncPayload: Sendable, Equatable {
     case pong(PongPayload)
     case ack(AckPayload)
     case error(ErrorPayload)
+    case assetRequest(AssetRequestPayload)
+    case assetResponse(AssetResponsePayload)
 
     public var messageType: FlowSyncMessageType {
         switch self {
@@ -76,6 +101,8 @@ public enum FlowSyncPayload: Sendable, Equatable {
         case .pong: return .pong
         case .ack: return .ack
         case .error: return .error
+        case .assetRequest: return .assetRequest
+        case .assetResponse: return .assetResponse
         }
     }
 }
@@ -165,6 +192,10 @@ public struct FlowSyncEnvelope: Codable, Sendable, Equatable {
             self.payload = .ack(try container.decode(AckPayload.self, forKey: .payload))
         case .error:
             self.payload = .error(try container.decode(ErrorPayload.self, forKey: .payload))
+        case .assetRequest:
+            self.payload = .assetRequest(try container.decode(AssetRequestPayload.self, forKey: .payload))
+        case .assetResponse:
+            self.payload = .assetResponse(try container.decode(AssetResponsePayload.self, forKey: .payload))
         }
     }
 
@@ -212,6 +243,10 @@ public struct FlowSyncEnvelope: Codable, Sendable, Equatable {
         case .ack(let value):
             try container.encode(value, forKey: .payload)
         case .error(let value):
+            try container.encode(value, forKey: .payload)
+        case .assetRequest(let value):
+            try container.encode(value, forKey: .payload)
+        case .assetResponse(let value):
             try container.encode(value, forKey: .payload)
         }
     }
@@ -309,17 +344,47 @@ public struct FlowSyncCapabilities: Codable, Sendable, Equatable {
     public let canToggleBluetoothPower: Bool
     public let supportsWol: Bool
     public let supportsLossless: Bool
+    public let supportsBleTransport: Bool
+    public let supportsAssetTransfer: Bool
+    public let bleL2capPsm: UInt16?
 
     public init(
         supportsBtHandoff: Bool = true,
         canToggleBluetoothPower: Bool = true,
         supportsWol: Bool = true,
-        supportsLossless: Bool = true
+        supportsLossless: Bool = true,
+        supportsBleTransport: Bool = false,
+        supportsAssetTransfer: Bool = false,
+        bleL2capPsm: UInt16? = nil
     ) {
         self.supportsBtHandoff = supportsBtHandoff
         self.canToggleBluetoothPower = canToggleBluetoothPower
         self.supportsWol = supportsWol
         self.supportsLossless = supportsLossless
+        self.supportsBleTransport = supportsBleTransport
+        self.supportsAssetTransfer = supportsAssetTransfer
+        self.bleL2capPsm = bleL2capPsm
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case supportsBtHandoff
+        case canToggleBluetoothPower
+        case supportsWol
+        case supportsLossless
+        case supportsBleTransport
+        case supportsAssetTransfer
+        case bleL2capPsm
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.supportsBtHandoff = try container.decodeIfPresent(Bool.self, forKey: .supportsBtHandoff) ?? true
+        self.canToggleBluetoothPower = try container.decodeIfPresent(Bool.self, forKey: .canToggleBluetoothPower) ?? true
+        self.supportsWol = try container.decodeIfPresent(Bool.self, forKey: .supportsWol) ?? true
+        self.supportsLossless = try container.decodeIfPresent(Bool.self, forKey: .supportsLossless) ?? true
+        self.supportsBleTransport = try container.decodeIfPresent(Bool.self, forKey: .supportsBleTransport) ?? false
+        self.supportsAssetTransfer = try container.decodeIfPresent(Bool.self, forKey: .supportsAssetTransfer) ?? false
+        self.bleL2capPsm = try container.decodeIfPresent(UInt16.self, forKey: .bleL2capPsm)
     }
 }
 
@@ -681,6 +746,8 @@ public enum FlowSyncQueueWindow {
     public static func slice(
         queue: [YMTrack],
         currentIndex: Int,
+        back: Int = FlowSyncConstants.queueWindowBack,
+        ahead: Int = FlowSyncConstants.queueWindowAhead,
         includeWindow: Bool,
         likedTrackIds: Set<String> = []
     ) -> FlowSyncQueueWindowSlice {
@@ -694,8 +761,8 @@ public enum FlowSyncQueueWindow {
         }
 
         let clampedIndex = max(0, min(currentIndex, queue.count - 1))
-        let start = max(0, clampedIndex - FlowSyncConstants.queueWindowBack)
-        let end = min(queue.count - 1, clampedIndex + FlowSyncConstants.queueWindowAhead)
+        let start = max(0, clampedIndex - max(0, back))
+        let end = min(queue.count - 1, clampedIndex + max(0, ahead))
 
         let window: [SyncTrackDTO]?
         if includeWindow {
@@ -1246,5 +1313,98 @@ public struct AudioPoolSyncPayload: Codable, Sendable, Equatable {
         self.devices = devices
         self.selectedHeadphoneMac = selectedHeadphoneMac
         self.selectedHeadphoneName = selectedHeadphoneName
+    }
+}
+
+// MARK: - v2.1 Asset Transfer Payloads (Covers & Lyrics)
+
+public enum FlowSyncAssetKind: String, Codable, Sendable, CaseIterable {
+    case cover
+    case coverThumb
+    case lyricsLrc
+    case lyricsPlain
+}
+
+public struct AssetRequestPayload: Codable, Sendable, Equatable {
+    public let requestId: String
+    public let kind: FlowSyncAssetKind
+    public let trackId: String
+    public let coverUri: String?
+    public let maxDimensionPx: Int?
+    public let preferL2cap: Bool
+
+    public init(
+        requestId: String = UUID().uuidString,
+        kind: FlowSyncAssetKind,
+        trackId: String,
+        coverUri: String? = nil,
+        maxDimensionPx: Int? = nil,
+        preferL2cap: Bool = true
+    ) {
+        self.requestId = requestId
+        self.kind = kind
+        self.trackId = trackId
+        self.coverUri = coverUri
+        self.maxDimensionPx = maxDimensionPx
+        self.preferL2cap = preferL2cap
+    }
+}
+
+public struct AssetResponsePayload: Codable, Sendable, Equatable {
+    public let requestId: String
+    public let kind: FlowSyncAssetKind
+    public let trackId: String
+    public let coverUri: String?
+    public let found: Bool
+    public let deliveredViaL2cap: Bool
+    public let mimeType: String?
+    public let dataBase64: String?
+    public let textContent: String?
+    public let errorReason: String?
+
+    public init(
+        requestId: String,
+        kind: FlowSyncAssetKind,
+        trackId: String,
+        coverUri: String? = nil,
+        found: Bool,
+        deliveredViaL2cap: Bool = false,
+        mimeType: String? = nil,
+        dataBase64: String? = nil,
+        textContent: String? = nil,
+        errorReason: String? = nil
+    ) {
+        self.requestId = requestId
+        self.kind = kind
+        self.trackId = trackId
+        self.coverUri = coverUri
+        self.found = found
+        self.deliveredViaL2cap = deliveredViaL2cap
+        self.mimeType = mimeType
+        self.dataBase64 = dataBase64
+        self.textContent = textContent
+        self.errorReason = errorReason
+    }
+}
+
+public struct L2capAssetMeta: Codable, Sendable, Equatable {
+    public let requestId: String
+    public let kind: FlowSyncAssetKind
+    public let trackId: String
+    public let coverUri: String?
+    public let mimeType: String
+
+    public init(
+        requestId: String,
+        kind: FlowSyncAssetKind,
+        trackId: String,
+        coverUri: String? = nil,
+        mimeType: String
+    ) {
+        self.requestId = requestId
+        self.kind = kind
+        self.trackId = trackId
+        self.coverUri = coverUri
+        self.mimeType = mimeType
     }
 }

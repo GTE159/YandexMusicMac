@@ -345,22 +345,48 @@ public struct PlayerBarView: View {
         }
     }
 
+    private func whenColor(isRemote: Bool, isSleeping: Bool) -> Color {
+        if isRemote { return YMTheme.accent }
+        if isSleeping { return YMTheme.fg40 }
+        return YMTheme.fg80
+    }
+
     // MARK: - Right Controls Section
 
     @ViewBuilder
     private var rightControlsSection: some View {
         HStack(spacing: windowState.isMiniWidth ? 6 : 10) {
-            if let peer = flowSync.connectedPeer {
+            if flowSync.connectedPeer != nil || !flowSync.pairedPeers.isEmpty {
+                let peerName = flowSync.connectedPeer?.peerName
+                    ?? flowSync.lastKnownPeer?.peerName
+                    ?? flowSync.pairedPeers.first?.peerName
+                    ?? "Телефон"
+                let isSleeping = flowSync.connectedPeer == nil
+                let channelLabel: String = {
+                    switch flowSync.activeChannel {
+                    case .lan:
+                        let rtt = flowSync.rttMs > 0 ? " · \(Int(flowSync.rttMs.rounded())) мс" : ""
+                        return "Wi-Fi LAN\(rtt)"
+                    case .ble:
+                        let rtt = flowSync.rttMs > 0 ? " · \(Int(flowSync.rttMs.rounded())) мс" : ""
+                        return "Bluetooth LE\(rtt)"
+                    case .none:
+                        return "FlowSync"
+                    }
+                }()
+
                 PlayerHoverIconButton(
                     systemName: flowSync.isRemoteControlled ? "laptopcomputer.and.arrow.down" : "iphone.and.arrow.forward",
                     fontSize: windowState.isMiniWidth ? 11 : 12,
-                    foregroundColor: flowSync.isRemoteControlled ? YMTheme.accent : YMTheme.fg80,
+                    foregroundColor: whenColor(isRemote: flowSync.isRemoteControlled, isSleeping: isSleeping),
                     isActive: flowSync.isRemoteControlled,
                     isDisabled: flowSync.handoffState.isInProgress,
                     buttonSize: windowState.isMiniWidth ? 24 : 28,
-                    helpText: flowSync.isRemoteControlled
-                        ? "Играет на \(peer.peerName) — вернуть воспроизведение на Mac"
-                        : "Передать воспроизведение на \(peer.peerName)"
+                    helpText: isSleeping
+                        ? "В режиме сна · \(peerName)"
+                        : (flowSync.isRemoteControlled
+                            ? "Играет на \(peerName) (\(channelLabel)) — вернуть воспроизведение на Mac"
+                            : "Передать воспроизведение на \(peerName) (\(channelLabel))")
                 ) {
                     Task {
                         if flowSync.isRemoteControlled {
@@ -373,14 +399,14 @@ public struct PlayerBarView: View {
 
                 if !flowSync.sharedAudioPool.isEmpty {
                     Menu {
-                        Section("Общий пул аудиоустройств") {
+                        Section(isSleeping ? "Общий пул (\(peerName) · в режиме сна)" : "Общий пул · \(peerName) · \(channelLabel)") {
                             ForEach(flowSync.sharedAudioPool) { device in
                                 Button {
                                     Task { await flowSync.selectSharedAudioDevice(device) }
                                 } label: {
                                     let statusSuffix = device.isConnectedOnMac
                                         ? " · на Mac"
-                                        : (device.isConnectedOnAndroid ? " · на \(peer.peerName)" : "")
+                                        : (device.isConnectedOnAndroid ? " · на \(peerName)" : "")
                                     let labelText = "\(device.name)\(statusSuffix)"
                                     if device.isSelected {
                                         Label(labelText, systemImage: "checkmark")
@@ -393,14 +419,14 @@ public struct PlayerBarView: View {
                     } label: {
                         Image(systemName: "airpodspro")
                             .font(.system(size: windowState.isMiniWidth ? 11 : 12))
-                            .foregroundStyle(flowSync.preferredHeadphoneMac != nil ? YMTheme.accent : YMTheme.fg80)
+                            .foregroundStyle(isSleeping ? YMTheme.fg40 : (flowSync.preferredHeadphoneMac != nil ? YMTheme.accent : YMTheme.fg80))
                             .frame(width: windowState.isMiniWidth ? 24 : 28, height: windowState.isMiniWidth ? 24 : 28)
                             .contentShape(Rectangle())
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .help("Общий пул аудиоустройств (Mac + \(peer.peerName))")
+                    .help(isSleeping ? "Телефон в режиме сна… · Общий пул аудиоустройств" : "Общий пул аудиоустройств (Mac + \(peerName))")
                 }
             }
 

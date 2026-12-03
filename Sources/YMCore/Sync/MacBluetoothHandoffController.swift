@@ -298,8 +298,13 @@ public actor MacBluetoothHandoffController {
     private let timing: BluetoothHandoffTiming
     private let audioRouteReadyCheck: (@Sendable (String?) async -> Bool)?
     private let audioRouteAbsentCheck: (@Sendable (String?) async -> Bool)?
+    private var isBleSyncActiveProvider: (@Sendable () async -> Bool)?
     private var idlePowerOffTask: Task<Void, Never>?
     public private(set) var didFlowEnableBluetooth: Bool = false
+
+    public func setBleSyncActiveProvider(_ provider: (@Sendable () async -> Bool)?) {
+        self.isBleSyncActiveProvider = provider
+    }
 
     public init(
         backend: any BluetoothSystemBackend = LiveIOBluetoothBackend(),
@@ -363,8 +368,10 @@ public actor MacBluetoothHandoffController {
         didFlowEnableBluetooth: Bool,
         canToggleBluetoothPower: Bool,
         pairedDevices: [BluetoothDeviceSnapshot],
-        excludingAudioAddress: String? = nil
+        excludingAudioAddress: String? = nil,
+        hasActiveBleSyncSession: Bool = false
     ) -> Bool {
+        guard !hasActiveBleSyncSession else { return false }
         guard autoManageBluetooth else { return false }
         guard didFlowEnableBluetooth else { return false }
         guard canToggleBluetoothPower else { return false }
@@ -734,12 +741,14 @@ public actor MacBluetoothHandoffController {
         excludingAudioAddress: String? = nil
     ) async -> Bool {
         let devices = backend.pairedDevices()
+        let hasBleSync = await isBleSyncActiveProvider?() ?? false
         let allowed = Self.shouldDisableBluetooth(
             autoManageBluetooth: autoManageBluetooth,
             didFlowEnableBluetooth: didFlowEnableBluetooth,
             canToggleBluetoothPower: backend.canTogglePower,
             pairedDevices: devices,
-            excludingAudioAddress: excludingAudioAddress
+            excludingAudioAddress: excludingAudioAddress,
+            hasActiveBleSyncSession: hasBleSync
         )
         guard allowed else {
             return false

@@ -9,15 +9,30 @@ public enum FlowSyncTransportState: Sendable, Equatable {
     case failed(String)
 }
 
+/// Operational status of the macOS BLE GATT server (`FlowSyncBleServer`).
+public enum FlowSyncBleServerStatus: Sendable, Equatable {
+    case stopped
+    case starting
+    case advertising
+    case connected
+    case bluetoothOff
+    case unauthorized
+    case failed(String)
+}
+
 /// Asynchronous events emitted by any `FlowSyncTransport` implementation.
 public enum FlowSyncTransportEvent: Sendable {
     case stateChanged(FlowSyncTransportState)
+    case activeChannelChanged(peerId: String, channel: FlowSyncChannelKind)
+    case bleStatusChanged(FlowSyncBleServerStatus)
     case peerConnected(peerId: String, peerName: String, capabilities: FlowSyncCapabilities?)
     case peerDisconnected(peerId: String?, reason: String?)
     case messageReceived(peerId: String, envelope: FlowSyncEnvelope)
     case rttUpdated(peerId: String, rttMs: Double)
     case pairingAttemptFailed(reason: String)
     case authenticationRejected(code: UInt16, reason: String)
+    case l2capAssetReceived(peerId: String, meta: L2capAssetMeta, data: Data)
+    case l2capAssetFailed(peerId: String, requestId: String, reason: String)
 }
 
 public enum FlowSyncTransportError: Error, LocalizedError, Sendable, Equatable {

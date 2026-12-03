@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(AppKit)
+import AppKit
+#endif
 
 /// FlowSync v1 configuration section embedded inside `SettingsView`.
 public struct FlowSyncSettingsSection: View {
@@ -30,6 +33,26 @@ public struct FlowSyncSettingsSection: View {
 
             if coordinator.isEnabled {
                 connectionStatusCard
+
+                HStack(spacing: 12) {
+                    Text("Режим транспорта:")
+                        .font(.system(size: 13))
+                        .foregroundStyle(YMTheme.fg80)
+
+                    YMPopupMenu(
+                        selectedTitle: transportModeTitle(coordinator.transportMode),
+                        options: [
+                            (FlowSyncTransportMode.auto, "Авто (Wi-Fi + BLE)"),
+                            (FlowSyncTransportMode.lanOnly, "Только Wi-Fi"),
+                            (FlowSyncTransportMode.bleOnly, "Только Bluetooth LE")
+                        ],
+                        selection: Binding(
+                            get: { coordinator.transportMode },
+                            set: { coordinator.transportMode = $0 }
+                        ),
+                        width: 220
+                    )
+                }
 
                 if let err = coordinator.lastErrorMessage, !err.isEmpty {
                     Text(err)
@@ -124,8 +147,12 @@ public struct FlowSyncSettingsSection: View {
                                                 Text("MAC: \(mac)")
                                             }
                                             if isOnline {
-                                                Text("В сети")
-                                                    .foregroundColor(.green)
+                                                let channelLabel = coordinator.activeChannel == .ble ? "Подключён · BLE" : "Подключён · Wi-Fi"
+                                                Text(channelLabel)
+                                                    .foregroundColor(coordinator.activeChannel == .ble ? .blue : .green)
+                                            } else {
+                                                Text("Не в сети")
+                                                    .foregroundColor(.secondary)
                                             }
                                         }
                                         .font(.caption2.monospaced())
@@ -255,56 +282,93 @@ public struct FlowSyncSettingsSection: View {
     }
 
     private var connectionStatusCard: some View {
-        HStack(spacing: 10) {
-            if let peer = coordinator.connectedPeer {
-                Circle()
-                    .fill(coordinator.isPeerTemporarilyDisconnected ? Color.orange : Color.green)
-                    .frame(width: 9, height: 9)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                if let peer = coordinator.connectedPeer {
+                    Circle()
+                        .fill(coordinator.isPeerTemporarilyDisconnected ? Color.orange : Color.green)
+                        .frame(width: 9, height: 9)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(coordinator.isPeerTemporarilyDisconnected ? "Восстановление связи с \(peer.peerName)..." : "Подключён телефон: \(peer.peerName)")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(YMTheme.fg)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(coordinator.isPeerTemporarilyDisconnected ? "Восстановление связи с \(peer.peerName)..." : "Подключён телефон: \(peer.peerName)")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(YMTheme.fg)
 
-                    HStack(spacing: 10) {
-                        Text(coordinator.isLocalOwner ? "Владелец: этот Mac" : "Владелец: \(peer.peerName) (режим пульта)")
-                        if coordinator.rttMs > 0 {
-                            Text("RTT: \(Int(coordinator.rttMs.rounded())) мс")
+                            if coordinator.activeChannel != .none {
+                                let isBle = coordinator.activeChannel == .ble
+                                let rttSuffix = coordinator.rttMs > 0 ? " · \(Int(coordinator.rttMs.rounded())) мс" : ""
+                                HStack(spacing: 4) {
+                                    Image(systemName: isBle ? "dot.radiowaves.left.and.right" : "wifi")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text((isBle ? "Bluetooth LE" : "Wi-Fi LAN") + rttSuffix)
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                }
+                                .foregroundStyle(isBle ? Color.blue : Color.green)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule()
+                                        .fill((isBle ? Color.blue : Color.green).opacity(0.14))
+                                )
+                            }
                         }
-                    }
-                    .font(.caption)
-                    .foregroundStyle(YMTheme.fg60)
-                }
 
-                Spacer()
-
-                if coordinator.isLocalOwner {
-                    Button {
-                        Task { await coordinator.initiateHandoffToPeer() }
-                    } label: {
-                        Label("Передать на телефон", systemImage: "iphone.and.arrow.forward")
+                        Text(coordinator.isLocalOwner ? "Владелец: этот Mac" : "Владелец: \(peer.peerName) (режим пульта)")
+                            .font(.caption)
+                            .foregroundStyle(YMTheme.fg60)
                     }
-                    .buttonStyle(YMGlassPillButtonStyle(primary: false, height: 30))
-                    .disabled(coordinator.handoffState.isInProgress)
+
+                    Spacer()
+
+                    if coordinator.isLocalOwner {
+                        Button {
+                            Task { await coordinator.initiateHandoffToPeer() }
+                        } label: {
+                            Label("Передать на телефон", systemImage: "iphone.and.arrow.forward")
+                        }
+                        .buttonStyle(YMGlassPillButtonStyle(primary: false, height: 30))
+                        .disabled(coordinator.handoffState.isInProgress)
+                    } else {
+                        Button {
+                            Task { await coordinator.initiateHandoffToLocal() }
+                        } label: {
+                            Label("Вернуть на Mac", systemImage: "laptopcomputer.and.arrow.down")
+                        }
+                        .buttonStyle(YMGlassPillButtonStyle(primary: true, height: 30))
+                        .disabled(coordinator.handoffState.isInProgress)
+                    }
+                } else if !coordinator.pairedPeers.isEmpty {
+                    let peerName = coordinator.lastKnownPeer?.peerName ?? coordinator.pairedPeers.first?.peerName ?? "Телефон"
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 9, height: 9)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("В режиме сна · \(peerName)")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(YMTheme.fg)
+                        Text(statusDescription)
+                            .font(.caption)
+                            .foregroundStyle(YMTheme.fg60)
+                    }
+
+                    Spacer()
                 } else {
-                    Button {
-                        Task { await coordinator.initiateHandoffToLocal() }
-                    } label: {
-                        Label("Вернуть на Mac", systemImage: "laptopcomputer.and.arrow.down")
-                    }
-                    .buttonStyle(YMGlassPillButtonStyle(primary: true, height: 30))
-                    .disabled(coordinator.handoffState.isInProgress)
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 9, height: 9)
+
+                    Text(statusDescription)
+                        .font(.system(size: 12))
+                        .foregroundStyle(YMTheme.fg60)
+
+                    Spacer()
                 }
-            } else {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 9, height: 9)
+            }
 
-                Text(statusDescription)
-                    .font(.system(size: 12))
-                    .foregroundStyle(YMTheme.fg60)
-
-                Spacer()
+            if coordinator.transportMode == .auto || coordinator.transportMode == .bleOnly {
+                bleServerStatusRow
             }
         }
         .padding(12)
@@ -316,6 +380,54 @@ public struct FlowSyncSettingsSection: View {
                         .strokeBorder(YMTheme.border, lineWidth: 1)
                 )
         )
+    }
+
+    @ViewBuilder
+    private var bleServerStatusRow: some View {
+        let (dotColor, text, showSettingsButton): (Color, String, Bool) = {
+            switch coordinator.bleStatus {
+            case .advertising:
+                return (.blue, "Bluetooth LE готов к подключению", false)
+            case .connected:
+                return (.green, "Bluetooth LE подключён", false)
+            case .bluetoothOff:
+                return (.orange, "Bluetooth выключен", false)
+            case .unauthorized:
+                return (.red, "Нет разрешения Bluetooth", true)
+            case .starting:
+                return (.blue, "Запуск Bluetooth LE…", false)
+            case .failed(let msg):
+                return (.red, "Bluetooth LE: \(msg)", false)
+            case .stopped:
+                return (YMTheme.fg40, "Bluetooth LE остановлен", false)
+            }
+        }()
+
+        Divider()
+            .overlay(YMTheme.border)
+
+        HStack(spacing: 8) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
+            Image(systemName: "dot.radiowaves.left.and.right")
+                .font(.system(size: 11))
+                .foregroundStyle(dotColor)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(YMTheme.fg80)
+            Spacer()
+            if showSettingsButton {
+                Button("Открыть Системные настройки") {
+                    #if canImport(AppKit)
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth") {
+                        NSWorkspace.shared.open(url)
+                    }
+                    #endif
+                }
+                .buttonStyle(YMGlassPillButtonStyle(primary: false, height: 24))
+            }
+        }
     }
 
     private var headphoneDeviceOptions: [(String, String)] {
@@ -335,6 +447,14 @@ public struct FlowSyncSettingsSection: View {
     private var selectedHeadphoneTitle: String {
         let current = coordinator.preferredHeadphoneMac ?? ""
         return headphoneDeviceOptions.first(where: { $0.0 == current })?.1 ?? "Авто (активное устройство)"
+    }
+
+    private func transportModeTitle(_ mode: FlowSyncTransportMode) -> String {
+        switch mode {
+        case .auto: return "Авто (Wi-Fi + BLE)"
+        case .lanOnly: return "Только Wi-Fi"
+        case .bleOnly: return "Только Bluetooth LE"
+        }
     }
 
     private func headphoneModeTitle(_ mode: HeadphoneMode) -> String {

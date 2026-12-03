@@ -21,6 +21,9 @@ public actor FlowSyncServer: FlowSyncTransport {
     private var macAddress: String?
     private var advertiseBonjour: Bool
     private var requestedPort: NWEndpoint.Port
+    private var effectivePort: NWEndpoint.Port
+    private var listenerDidBecomeReady: Bool = false
+    private var didFallbackToAnyPort: Bool = false
     private var pingIntervalSeconds: TimeInterval
     private var authTimeoutSeconds: TimeInterval
     private var capabilities: FlowSyncCapabilities
@@ -36,6 +39,7 @@ public actor FlowSyncServer: FlowSyncTransport {
         var peerId: String?
         var peerName: String?
         var pendingPings: [String: TimeInterval] = [:]
+        var lastActivityUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
         var authTimeoutTask: Task<Void, Never>?
     }
 
@@ -44,7 +48,7 @@ public actor FlowSyncServer: FlowSyncTransport {
         displayName: String = Host.current().localizedName ?? "Mac",
         ownerUid: String? = nil,
         macAddress: String? = FlowSyncSecurity.localMacAddress(),
-        port: UInt16 = 0,
+        port: UInt16 = FlowSyncConstants.defaultServerPort,
         advertiseBonjour: Bool = true,
         pingIntervalSeconds: TimeInterval = 15,
         authTimeoutSeconds: TimeInterval = 15,
@@ -52,7 +56,8 @@ public actor FlowSyncServer: FlowSyncTransport {
             supportsBtHandoff: true,
             canToggleBluetoothPower: true,
             supportsWol: true,
-            supportsLossless: true
+            supportsLossless: true,
+            supportsAssetTransfer: true
         ),
         snapshotProvider: @escaping @Sendable () async -> PlaybackStateSnapshot = {
             PlaybackStateSnapshot.empty(ownerId: "")
@@ -65,7 +70,9 @@ public actor FlowSyncServer: FlowSyncTransport {
         self.displayName = displayName
         self.ownerUid = ownerUid
         self.macAddress = macAddress
-        self.requestedPort = port == 0 ? .any : (NWEndpoint.Port(rawValue: port) ?? .any)
+        let resolvedPort = port == 0 ? NWEndpoint.Port.any : (NWEndpoint.Port(rawValue: port) ?? .any)
+        self.requestedPort = resolvedPort
+        self.effectivePort = resolvedPort
         self.advertiseBonjour = advertiseBonjour
         self.pingIntervalSeconds = pingIntervalSeconds
         self.authTimeoutSeconds = authTimeoutSeconds
@@ -160,17 +167,47 @@ public actor FlowSyncServer: FlowSyncTransport {
         }
 
         continuation.yield(.stateChanged(.starting))
-        let deviceId = await resolveDeviceId()
+        effectivePort = requestedPort
+        listenerDidBecomeReady = false
+        didFallbackToAnyPort = false
 
+        do {
+            try await startListener(on: effectivePort)
+        } catch {
+            if effectivePort != .any && !didFallbackToAnyPort {
+                didFallbackToAnyPort = true
+                effectivePort = .any
+                try await startListener(on: .any)
+            } else {
+                throw error
+            }
+        }
+        startHeartbeatLoop()
+    }
+
+    private func makeListenerParameters() -> NWParameters {
         let wsOptions = NWProtocolWebSocket.Options()
         wsOptions.autoReplyPing = true
         wsOptions.maximumMessageSize = 2 * 1024 * 1024
 
-        let parameters = NWParameters.tcp
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        tcpOptions.enableKeepalive = true
+        tcpOptions.keepaliveIdle = 15
+        tcpOptions.keepaliveInterval = 5
+        tcpOptions.keepaliveCount = 3
+
+        let parameters = NWParameters(tls: nil, tcp: tcpOptions)
         parameters.includePeerToPeer = true
         parameters.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
+        return parameters
+    }
 
-        let newListener = try NWListener(using: parameters, on: requestedPort)
+    private func startListener(on port: NWEndpoint.Port) async throws {
+        let deviceId = await resolveDeviceId()
+        let parameters = makeListenerParameters()
+
+        let newListener = try NWListener(using: parameters, on: port)
         if advertiseBonjour {
             let uidHash = ownerUid.map { FlowSyncSecurity.computeUidHash(ownerUid: $0) } ?? ""
             let txt = Self.buildTXTRecord(
@@ -190,7 +227,7 @@ public actor FlowSyncServer: FlowSyncTransport {
 
         newListener.stateUpdateHandler = { [weak self] state in
             Task {
-                await self?.handleListenerState(state)
+                await self?.handleListenerState(state, from: newListener)
             }
         }
 
@@ -202,7 +239,10 @@ public actor FlowSyncServer: FlowSyncTransport {
 
         self.listener = newListener
         newListener.start(queue: queue)
-        startHeartbeatLoop()
+    }
+
+    public func ensureBonjourRefreshed() async {
+        await refreshBonjourService()
     }
 
     public func stop() async {
@@ -252,9 +292,65 @@ public actor FlowSyncServer: FlowSyncTransport {
         }
     }
 
-    /// Sends a `ping` to all authenticated peers and records monotonic timestamps for RTT measurement.
+    /// Probes whether an authenticated LAN connection for `peerId` is still responsive.
+    /// Sends an immediate `ping` and waits up to `timeoutMs` for a `pong` or incoming activity.
+    /// If silent, immediately tears down the zombie socket and returns `false`.
+    public func probePeerLiveness(_ peerId: String, timeoutMs: Int = 1500) async -> Bool {
+        guard let ctx = connections.values.first(where: { $0.isAuthenticated && $0.peerId == peerId }) else {
+            return false
+        }
+        let connId = ctx.id
+        let probeStartUptime = ProcessInfo.processInfo.systemUptime
+        let initialActivityUptime = ctx.lastActivityUptime
+        let clientTimeMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let deviceId = await resolveDeviceId()
+        let envelope = FlowSyncEnvelope(
+            senderId: deviceId,
+            stateRevision: currentRevision,
+            payload: .ping(PingPayload(clientTimeMs: clientTimeMs))
+        )
+        guard let data = try? encodeEnvelope(envelope) else {
+            return false
+        }
+
+        if var updated = connections[connId] {
+            updated.pendingPings[envelope.msgId] = probeStartUptime
+            connections[connId] = updated
+        } else {
+            return false
+        }
+        sendFrame(data, on: ctx.connection)
+
+        let stepMs = 50
+        let maxSteps = max(1, timeoutMs / stepMs)
+        for _ in 0..<maxSteps {
+            try? await Task.sleep(for: .milliseconds(stepMs))
+            if Task.isCancelled { return false }
+            guard let current = connections[connId], current.isAuthenticated else {
+                return false
+            }
+            let pongReceived = current.pendingPings[envelope.msgId] == nil
+            let activityObserved = current.lastActivityUptime > max(initialActivityUptime, probeStartUptime)
+            if pongReceived || activityObserved {
+                return true
+            }
+        }
+
+        cleanupConnection(id: connId, reason: "LAN_PROBE_FAILED")
+        return false
+    }
+
+    /// Sends a `ping` to all authenticated peers, records monotonic timestamps for RTT measurement,
+    /// and cleans up dead/zombie connections silent for more than 75 seconds.
     public func sendHeartbeatPing() async {
         let nowUptime = ProcessInfo.processInfo.systemUptime
+        let staleIds = connections.values
+            .filter { $0.isAuthenticated && (nowUptime - $0.lastActivityUptime) > 75.0 }
+            .map(\.id)
+        for staleId in staleIds {
+            cleanupConnection(id: staleId, reason: "HEARTBEAT_TIMEOUT")
+        }
+
         let clientTimeMs = Int64(Date().timeIntervalSince1970 * 1000)
         let deviceId = await resolveDeviceId()
 
@@ -308,13 +404,30 @@ public actor FlowSyncServer: FlowSyncTransport {
         )
     }
 
-    private func handleListenerState(_ state: NWListener.State) {
+    private func handleListenerState(_ state: NWListener.State, from sourceListener: NWListener) async {
+        guard listener === sourceListener else { return }
         switch state {
         case .ready:
+            listenerDidBecomeReady = true
             if let port = listener?.port?.rawValue {
                 continuation.yield(.stateChanged(.listening(port: port)))
             }
         case .failed(let error):
+            if !listenerDidBecomeReady && effectivePort != .any && !didFallbackToAnyPort {
+                didFallbackToAnyPort = true
+                effectivePort = .any
+                sourceListener.stateUpdateHandler = nil
+                sourceListener.newConnectionHandler = nil
+                sourceListener.cancel()
+                listener = nil
+                do {
+                    try await startListener(on: .any)
+                    return
+                } catch {
+                    continuation.yield(.stateChanged(.failed(error.localizedDescription)))
+                    return
+                }
+            }
             continuation.yield(.stateChanged(.failed(error.localizedDescription)))
         case .cancelled:
             continuation.yield(.stateChanged(.stopped))
@@ -326,7 +439,12 @@ public actor FlowSyncServer: FlowSyncTransport {
     private func acceptConnection(_ connection: NWConnection) {
         let connId = UUID()
         let nonce = FlowSyncSecurity.generateNonce()
-        let ctx = ConnectionContext(id: connId, connection: connection, nonce: nonce)
+        let ctx = ConnectionContext(
+            id: connId,
+            connection: connection,
+            nonce: nonce,
+            lastActivityUptime: ProcessInfo.processInfo.systemUptime
+        )
         connections[connId] = ctx
 
         connection.stateUpdateHandler = { [weak self] state in
@@ -405,7 +523,9 @@ public actor FlowSyncServer: FlowSyncTransport {
     }
 
     private func handleReceivedData(_ data: Data, connectionId: UUID) async {
-        guard let ctx = connections[connectionId] else { return }
+        guard var ctx = connections[connectionId] else { return }
+        ctx.lastActivityUptime = ProcessInfo.processInfo.systemUptime
+        connections[connectionId] = ctx
         let envelope: FlowSyncEnvelope
         do {
             envelope = try decoder.decode(FlowSyncEnvelope.self, from: data)
