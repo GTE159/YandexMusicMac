@@ -320,16 +320,14 @@ public actor FlowSyncAssetManager {
             sourceData = await OfflineStorageStore.shared.localCoverData(for: coverUri)
         }
         if sourceData == nil {
-            if let nsImg = await MainActor.run(body: {
-                ImagePipeline.shared.cachedImage(for: canonicalUri, size: .large)
+            sourceData = await MainActor.run { () -> Data? in
+                let img = ImagePipeline.shared.cachedImage(for: canonicalUri, size: .large)
                     ?? ImagePipeline.shared.cachedImage(for: canonicalUri, size: .artwork)
                     ?? ImagePipeline.shared.cachedImage(for: canonicalUri, size: .medium)
                     ?? ImagePipeline.shared.cachedImage(for: canonicalUri, size: .small)
                     ?? ImagePipeline.shared.cachedImage(for: coverUri, size: .large)
                     ?? ImagePipeline.shared.cachedImage(for: coverUri, size: .artwork)
-            }),
-               let tiff = nsImg.tiffRepresentation {
-                sourceData = tiff
+                return img?.tiffRepresentation
             }
         }
         if sourceData == nil {
