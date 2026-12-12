@@ -35,6 +35,7 @@ public struct MainSplitView: View {
     @UIState private var themeManager = YMThemeManager.shared
     @UIState private var columnVisibility: NavigationSplitViewVisibility = .all
     @UIState private var keyEventMonitor: Any? = nil
+    @UIState private var mouseEventMonitor: Any? = nil
 
     public init() {}
 
@@ -76,6 +77,7 @@ public struct MainSplitView: View {
             setupRotorAudioHooks()
             themeManager.updateWindowAppearance()
             setupKeyboardMonitor()
+            setupMouseMonitor()
             Task {
                 await playlistsService.ensureLoaded()
                 await OfflineDownloadManager.shared.loadIndexIfNeeded()
@@ -85,6 +87,10 @@ public struct MainSplitView: View {
             if let monitor = keyEventMonitor {
                 NSEvent.removeMonitor(monitor)
                 keyEventMonitor = nil
+            }
+            if let monitor = mouseEventMonitor {
+                NSEvent.removeMonitor(monitor)
+                mouseEventMonitor = nil
             }
         }
         .onChange(of: columnVisibility) { _, newVisibility in
@@ -366,6 +372,9 @@ public struct MainSplitView: View {
                                 case .artist(let id, let name):
                                     ArtistDetailView(artistId: id, artistName: name)
                                         .id("artist_\(id)")
+                                case .artistTracks(let id, let name):
+                                    ArtistAllTracksView(artistId: id, artistName: name)
+                                        .id("artist_tracks_\(id)")
                                 case .album(let id, let title):
                                     AlbumDetailView(albumId: id, albumTitle: title)
                                         .id("album_\(id)")
@@ -518,6 +527,12 @@ public struct MainSplitView: View {
                 guard let keyWindow = NSApp.keyWindow, WindowState.shared.isValidAppWindow(keyWindow) else {
                     return false
                 }
+                if flags.isEmpty && keyCode == 53,
+                   let responder = keyWindow.firstResponder,
+                   responder is NSTextView || responder is NSText {
+                    keyWindow.makeFirstResponder(nil)
+                    return true
+                }
                 // If the user is currently editing text in a search field or text view, preserve native cursor navigation
                 if let responder = keyWindow.firstResponder,
                    responder is NSTextView || responder is NSText {
@@ -543,6 +558,24 @@ public struct MainSplitView: View {
                 return false
             }
             return handled ? nil : event
+        }
+    }
+
+    private func setupMouseMonitor() {
+        guard mouseEventMonitor == nil else { return }
+        mouseEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
+            MainActor.assumeIsolated {
+                if let window = event.window,
+                   WindowState.shared.isValidAppWindow(window),
+                   let responderView = window.firstResponder as? NSTextView {
+                    let containerView: NSView = responderView.enclosingScrollView ?? responderView.superview ?? responderView
+                    let pointInContainer = containerView.convert(event.locationInWindow, from: nil)
+                    if !containerView.bounds.contains(pointInContainer) {
+                        window.makeFirstResponder(nil)
+                    }
+                }
+            }
+            return event
         }
     }
 }

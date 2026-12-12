@@ -137,10 +137,31 @@ public struct ArtistDetailView: View {
                     // Popular Tracks Section
                     if !info.popularTracks.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("Популярные треки")
-                                .font(.system(size: 18, weight: .bold))
-                                .foregroundStyle(YMTheme.fg)
-                                .padding(.horizontal, 24)
+                            HStack(alignment: .center, spacing: 8) {
+                                Text("Популярные треки")
+                                    .font(.system(size: 18, weight: .bold))
+                                    .foregroundStyle(YMTheme.fg)
+
+                                Spacer(minLength: 0)
+
+                                Button {
+                                    coordinator.navigate(to: .artistTracks(id: info.artist.id, name: info.artist.name))
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if let total = info.counts?.tracks, total > 0 {
+                                            Text("Все треки (\(total))")
+                                        } else {
+                                            Text("Все треки")
+                                        }
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 11, weight: .semibold))
+                                    }
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(YMTheme.accent)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 24)
 
                             TrackTableView(
                                 tracks: cachedPopularTracks,

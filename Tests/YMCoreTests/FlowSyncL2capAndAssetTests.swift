@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import YMCore
@@ -205,5 +206,63 @@ struct FlowSyncL2capAndAssetTests {
         #expect(bh1 == nil)
         #expect(bh2 == nil)
         #expect(await counter.count() == countAfterBh1 + 1)
+    }
+
+    @Test("prepareCoverForRequest keeps high-res cover for .lan and compresses <= 14KB for .bleGatt")
+    func testPrepareCoverForRequestLanVsBleGatt() async {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flowsync_cover_test_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let mgr = FlowSyncAssetManager(cacheDir: tmpDir)
+
+        // Create a 600x600 noisy JPEG > 60 KB
+        let width = 600
+        let height = 600
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: width,
+            pixelsHigh: height,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: width * 4,
+            bitsPerPixel: 32
+        )!
+        if let bitmapData = rep.bitmapData {
+            for i in 0..<(width * height * 4) {
+                bitmapData[i] = UInt8((i * 37 + (i / 17)) & 0xFF)
+            }
+        }
+        let sourceJpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92])!
+        #expect(sourceJpeg.count > 48 * 1024)
+
+        let req = AssetRequestPayload(
+            requestId: "req-cover-lan-test",
+            kind: .cover,
+            trackId: "999",
+            coverUri: "avatars.yandex.net/get-music-content/1/2/%%",
+            maxDimensionPx: 600,
+            preferL2cap: false
+        )
+
+        let lanPrepared = await mgr.prepareCoverForRequest(req, channel: .lan, sourceDataOverride: sourceJpeg)
+        #expect(lanPrepared != nil)
+        if let lanData = lanPrepared?.jpegData {
+            #expect(lanData.count > 48 * 1024)
+            let lanRep = NSBitmapImageRep(data: lanData)
+            #expect(lanRep?.pixelsWide == 600)
+            #expect(lanRep?.pixelsHigh == 600)
+        }
+
+        let gattPrepared = await mgr.prepareCoverForRequest(req, channel: .bleGatt, sourceDataOverride: sourceJpeg)
+        #expect(gattPrepared != nil)
+        if let gattData = gattPrepared?.jpegData {
+            #expect(gattData.count <= 14 * 1024)
+            let gattRep = NSBitmapImageRep(data: gattData)
+            #expect((gattRep?.pixelsWide ?? 999) <= 192)
+        }
     }
 }

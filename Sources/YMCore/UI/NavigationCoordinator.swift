@@ -2,6 +2,7 @@ import SwiftUI
 
 public enum AppRoute: Hashable, Sendable {
     case artist(id: String, name: String)
+    case artistTracks(id: String, name: String)
     case album(id: String, title: String)
 }
 

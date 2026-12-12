@@ -40,8 +40,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     /// Вызывается macOS при клике на иконку приложения в Dock
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag || mainWindow?.isVisible == false {
+        if mainWindow == nil {
+            configureMainWindowIfNeeded()
+        }
+        if let window = mainWindow {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
             showMainWindow()
+            return false
         }
         return true
     }
@@ -97,6 +104,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             guard WindowState.shared.isValidAppWindow(window) else { continue }
             if mainWindow == nil {
                 mainWindow = window
+            } else if window !== mainWindow {
+                window.close()
+                continue
             }
             guard window === mainWindow else { continue }
             if window.delegate !== self {
@@ -327,7 +337,7 @@ struct YandexMusicMacApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
+        Window("flow~", id: "main") {
             Group {
                 if authService.isAuthenticated {
                     MainSplitView()

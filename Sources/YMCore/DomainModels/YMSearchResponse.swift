@@ -152,19 +152,35 @@ public struct YMSearchTracksBlock: Codable, Sendable {
     }
 }
 
+public struct YMPager: Codable, Sendable, Equatable {
+    public let page: Int?
+    public let perPage: Int?
+    public let total: Int?
+
+    public init(page: Int? = nil, perPage: Int? = nil, total: Int? = nil) {
+        self.page = page
+        self.perPage = perPage
+        self.total = total
+    }
+}
+
 public struct YMArtistTracksResponse: Codable, Sendable {
     public let tracks: [YMTrack]
+    public let pager: YMPager?
 
     enum CodingKeys: String, CodingKey {
         case tracks
+        case pager
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.tracks = FlexibleArrayDecoder.decodeLossy(YMTrack.self, from: container, forKey: .tracks)
+        self.pager = try? container.decodeIfPresent(YMPager.self, forKey: .pager)
     }
 
-    public init(tracks: [YMTrack] = []) {
+    public init(tracks: [YMTrack] = [], pager: YMPager? = nil) {
         self.tracks = tracks
+        self.pager = pager
     }
 }

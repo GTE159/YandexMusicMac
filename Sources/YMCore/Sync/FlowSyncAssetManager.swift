@@ -302,6 +302,12 @@ public actor FlowSyncAssetManager {
 
     // MARK: - Sender-Side Preparation
 
+    public enum AssetTransferChannel: Sendable {
+        case lan
+        case bleL2cap
+        case bleGatt
+    }
+
     public struct PreparedCover: Sendable {
         public let jpegData: Data
         public let mimeType: String
@@ -311,11 +317,25 @@ public actor FlowSyncAssetManager {
         _ request: AssetRequestPayload,
         isBleWithoutL2cap: Bool
     ) async -> PreparedCover? {
+        await prepareCoverForRequest(
+            request,
+            channel: isBleWithoutL2cap ? .bleGatt : .bleL2cap
+        )
+    }
+
+    public func prepareCoverForRequest(
+        _ request: AssetRequestPayload,
+        channel: AssetTransferChannel,
+        sourceDataOverride: Data? = nil
+    ) async -> PreparedCover? {
         guard let coverUri = request.coverUri, !coverUri.isEmpty else { return nil }
 
         // 1. Local RAM / Offline / Network (4s timeout)
         let canonicalUri = CacheKey.normalizeCoverUri(coverUri)
-        var sourceData: Data? = await OfflineStorageStore.shared.localCoverData(for: canonicalUri)
+        var sourceData: Data? = sourceDataOverride
+        if sourceData == nil {
+            sourceData = await OfflineStorageStore.shared.localCoverData(for: canonicalUri)
+        }
         if sourceData == nil && canonicalUri != coverUri {
             sourceData = await OfflineStorageStore.shared.localCoverData(for: coverUri)
         }
@@ -331,10 +351,33 @@ public actor FlowSyncAssetManager {
             }
         }
         if sourceData == nil {
-            sourceData = await fetchCoverDataFromNetworkWithTimeout(coverUri: canonicalUri.isEmpty ? coverUri : canonicalUri, timeoutSeconds: 4.0)
+            let networkSize: YMCoverSize = (channel == .lan && request.kind != .coverThumb) ? .large : .artwork
+            sourceData = await fetchCoverDataFromNetworkWithTimeout(
+                coverUri: canonicalUri.isEmpty ? coverUri : canonicalUri,
+                size: networkSize,
+                timeoutSeconds: 4.0
+            )
         }
         guard let raw = sourceData else { return nil }
 
+        if channel == .lan && request.kind != .coverThumb {
+            let maxLanBytes = 512 * 1024
+            if let directMime = Self.directPassthroughMimeType(for: raw), raw.count <= maxLanBytes {
+                return PreparedCover(jpegData: raw, mimeType: directMime)
+            }
+            let lanMaxDim = max(request.maxDimensionPx ?? 600, 600)
+            if let jpeg = Self.encodeResizedJpeg(data: raw, maxDimension: lanMaxDim, quality: 0.92),
+               jpeg.count <= maxLanBytes {
+                return PreparedCover(jpegData: jpeg, mimeType: "image/jpeg")
+            }
+            if let jpeg2 = Self.encodeResizedJpeg(data: raw, maxDimension: lanMaxDim, quality: 0.80),
+               jpeg2.count <= maxLanBytes {
+                return PreparedCover(jpegData: jpeg2, mimeType: "image/jpeg")
+            }
+            return nil
+        }
+
+        let isBleGatt = (channel == .bleGatt)
         let maxDim: Int
         let maxBytes: Int
         let initialQuality: CGFloat
@@ -342,7 +385,7 @@ public actor FlowSyncAssetManager {
             maxDim = 96
             maxBytes = 6 * 1024
             initialQuality = 0.65
-        } else if isBleWithoutL2cap {
+        } else if isBleGatt {
             maxDim = min(request.maxDimensionPx ?? 192, 192)
             maxBytes = 14 * 1024
             initialQuality = 0.65
@@ -357,16 +400,28 @@ public actor FlowSyncAssetManager {
             return PreparedCover(jpegData: jpeg, mimeType: "image/jpeg")
         }
 
-        let fallbackQuality: CGFloat = isBleWithoutL2cap ? 0.50 : 0.62
+        let fallbackQuality: CGFloat = isBleGatt ? 0.50 : 0.62
         if let jpeg2 = Self.encodeResizedJpeg(data: raw, maxDimension: maxDim, quality: fallbackQuality),
            jpeg2.count <= maxBytes {
             return PreparedCover(jpegData: jpeg2, mimeType: "image/jpeg")
         }
 
-        let smallerDim = request.kind == .coverThumb ? 72 : (isBleWithoutL2cap ? 160 : 256)
+        let smallerDim = request.kind == .coverThumb ? 72 : (isBleGatt ? 160 : 256)
         if let jpeg3 = Self.encodeResizedJpeg(data: raw, maxDimension: smallerDim, quality: fallbackQuality),
            jpeg3.count <= maxBytes {
             return PreparedCover(jpegData: jpeg3, mimeType: "image/jpeg")
+        }
+        return nil
+    }
+
+    private static func directPassthroughMimeType(for data: Data) -> String? {
+        guard data.count >= 4 else { return nil }
+        let bytes = [UInt8](data.prefix(4))
+        if bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+            return "image/jpeg"
+        }
+        if bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 {
+            return "image/png"
         }
         return nil
     }
@@ -391,8 +446,12 @@ public actor FlowSyncAssetManager {
         }
     }
 
-    private func fetchCoverDataFromNetworkWithTimeout(coverUri: String, timeoutSeconds: TimeInterval) async -> Data? {
-        guard let url = YMCoverURLBuilder.buildURL(from: coverUri, size: .artwork) else { return nil }
+    private func fetchCoverDataFromNetworkWithTimeout(
+        coverUri: String,
+        size: YMCoverSize = .artwork,
+        timeoutSeconds: TimeInterval
+    ) async -> Data? {
+        guard let url = YMCoverURLBuilder.buildURL(from: coverUri, size: size) else { return nil }
         return await withTaskGroup(of: Data?.self) { group in
             group.addTask {
                 var req = URLRequest(url: url)

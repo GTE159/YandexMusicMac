@@ -409,6 +409,26 @@ public final class AudioPlayerEngine {
         playTrack(at: self.currentIndex)
     }
 
+    /// Replaces `queue` and `currentIndex` around the currently playing track without restarting playback,
+    /// resetting `progressTracker`, or emitting skip telemetry.
+    public func replaceQueuePreservingCurrentTrack(_ newQueue: [YMTrack], currentIndex: Int) {
+        guard !isRemoteControlled, newQueue.indices.contains(currentIndex) else { return }
+        resetQueueContinuation()
+        self.queue = newQueue
+        self.currentIndex = currentIndex
+        self.hasPrefetchedNextTrack = false
+        self.nextPreloadedStream = nil
+        self.queueVersion &+= 1
+        if isShuffleEnabled {
+            self.unshuffledQueue = newQueue
+        } else {
+            self.unshuffledQueue = []
+        }
+        syncNowPlayingQueue()
+        maybePrefetchQueueContinuation()
+        onLocalStateChanged?()
+    }
+
     /// Attaches an async pagination provider for the active non-wave queue (e.g. Favorites or Search),
     /// allowing seamless playback and hotkey/button skipping beyond the initial loaded batch (50+ tracks).
     public func attachQueueContinuation(_ provider: @escaping QueueContinuationProvider) {

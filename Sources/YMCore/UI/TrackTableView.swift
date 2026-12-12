@@ -163,6 +163,7 @@ public struct TrackTableView: View {
     }
 
     private func handleRowTap(track: YMTrack, index: Int) {
+        defocusActiveTextFieldIfNeeded()
         let now = ProcessInfo.processInfo.systemUptime
         let modifiers = NSApp?.currentEvent?.modifierFlags ?? []
         let isCommandPressed = modifiers.contains(.command)
@@ -346,6 +347,15 @@ private struct TrackRowCoverView: View {
     }
 }
 
+@MainActor
+private func defocusActiveTextFieldIfNeeded() {
+    if let window = NSApp.keyWindow ?? NSApp.mainWindow,
+       WindowState.shared.isValidAppWindow(window),
+       window.firstResponder is NSTextView || window.firstResponder is NSTextField {
+        window.makeFirstResponder(nil)
+    }
+}
+
 private struct ModernTrackRow: View {
     let track: YMTrack
     let index: Int
@@ -369,6 +379,7 @@ private struct ModernTrackRow: View {
     private let hoverManager = TrackHoverManager.shared
 
     private func triggerPlaybackAction() {
+        defocusActiveTextFieldIfNeeded()
         if isCurrentTrack {
             AudioPlayerEngine.shared.togglePlayPause()
         } else {

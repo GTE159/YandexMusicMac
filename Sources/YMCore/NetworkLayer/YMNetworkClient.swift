@@ -1092,12 +1092,17 @@ public actor YMNetworkClient {
     // MARK: - Search & Artist API
 
     /// GET /artists/{artistId}/tracks?page={page}&page-size={pageSize}
-    public func fetchArtistTracks(artistId: String, page: Int = 0, pageSize: Int = 20) async throws -> [YMTrack] {
+    public func fetchArtistTracksPage(artistId: String, page: Int = 0, pageSize: Int = 30) async throws -> YMArtistTracksResponse {
         let queryItems = [
             URLQueryItem(name: "page", value: String(page)),
             URLQueryItem(name: "page-size", value: String(pageSize))
         ]
-        let response: YMArtistTracksResponse = try await request(endpoint: "/artists/\(Self.escapePath(artistId))/tracks", queryItems: queryItems)
+        return try await request(endpoint: "/artists/\(Self.escapePath(artistId))/tracks", queryItems: queryItems)
+    }
+
+    /// GET /artists/{artistId}/tracks?page={page}&page-size={pageSize}
+    public func fetchArtistTracks(artistId: String, page: Int = 0, pageSize: Int = 20) async throws -> [YMTrack] {
+        let response = try await fetchArtistTracksPage(artistId: artistId, page: page, pageSize: pageSize)
         return response.tracks
     }
 

@@ -2436,6 +2436,30 @@ func testYMTouchBarControllerConfiguration() {
     #expect(removedVolumeItem == nil)
 }
 
+@Test("AudioPlayerEngine.replaceQueuePreservingCurrentTrack preserves current track and isPlaying state")
+@MainActor
+func testAudioPlayerEngineReplaceQueuePreservingCurrentTrack() {
+    let engine = AudioPlayerEngine()
+    let t1 = YMTrack(id: "1", title: "First")
+    let t2 = YMTrack(id: "2", title: "Current")
+    let t3 = YMTrack(id: "3", title: "Third")
+
+    engine.setQueue([t2], startingAt: 0)
+    let playingBefore = engine.isPlaying
+    engine.progressTracker.currentTime = 42.5
+    let versionBefore = engine.queueVersion
+
+    engine.replaceQueuePreservingCurrentTrack([t1, t2, t3], currentIndex: 1)
+
+    #expect(engine.queue.map(\.id) == ["1", "2", "3"])
+    #expect(engine.currentIndex == 1)
+    #expect(engine.currentTrack?.id == "2")
+    #expect(engine.isPlaying == playingBefore)
+    #expect(engine.progressTracker.currentTime == 42.5)
+    #expect(engine.queueVersion == versionBefore &+ 1)
+    engine.stopAndClear()
+}
+
 
 
 

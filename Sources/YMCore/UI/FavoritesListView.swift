@@ -17,6 +17,8 @@ public struct FavoritesListView: View {
     @UIState private var isMultiSelectMode: Bool = false
     @UIState private var selectedTrackIds: Set<String> = []
     @UIState private var isApplyingSelectionAction: Bool = false
+    @UIState private var filteredQueueTrackIds: Set<String> = []
+    @FocusState private var isSearchFieldFocused: Bool
 
     public init() {}
 
@@ -208,6 +210,10 @@ public struct FavoritesListView: View {
                     TextField("Поиск по моим трекам, исполнителям и альбомам...", text: $filterQuery)
                         .textFieldStyle(.plain)
                         .font(.system(size: 13))
+                        .focused($isSearchFieldFocused)
+                        .onSubmit {
+                            defocusSearchField()
+                        }
 
                     if likesService.isIndexingCatalog {
                         ProgressView()
@@ -222,7 +228,7 @@ public struct FavoritesListView: View {
 
                         Button {
                             filterQuery = ""
-                            likesService.pruneSearchCatalogIfNeeded()
+                            defocusSearchField()
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(YMTheme.fg40)
@@ -275,7 +281,7 @@ public struct FavoritesListView: View {
                             .foregroundStyle(YMTheme.fg60)
                         Button("Очистить поиск") {
                             filterQuery = ""
-                            likesService.pruneSearchCatalogIfNeeded()
+                            defocusSearchField()
                         }
                         .buttonStyle(YMGlassPillButtonStyle(primary: false))
                         .padding(.top, 4)
@@ -290,10 +296,16 @@ public struct FavoritesListView: View {
                     TrackTableView(
                         tracks: displayedTracks,
                         onPlayTrack: { track in
+                            defocusSearchField()
                             audioEngine.isWaveMode = false
                             let isFiltered = !filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             let playable = displayedTracks.filter { !$0.isPlaceholder && !$0.isSpacer }
                             if let idx = playable.firstIndex(where: { $0.id == track.id }) {
+                                if isFiltered {
+                                    filteredQueueTrackIds = Set(playable.map(\.id))
+                                } else {
+                                    filteredQueueTrackIds.removeAll()
+                                }
                                 audioEngine.setQueue(playable, startingAt: idx)
                                 if !isFiltered {
                                     attachSequentialLikesContinuation()
@@ -303,8 +315,18 @@ public struct FavoritesListView: View {
                                     if let resolved = await likesService.fetchTrackImmediately(trackId: track.id) {
                                         let updatedPlayable = displayedTracks.filter { !$0.isPlaceholder && !$0.isSpacer }
                                         if let newIdx = updatedPlayable.firstIndex(where: { $0.id == resolved.id }) {
+                                            if isFiltered {
+                                                filteredQueueTrackIds = Set(updatedPlayable.map(\.id))
+                                            } else {
+                                                filteredQueueTrackIds.removeAll()
+                                            }
                                             audioEngine.setQueue(updatedPlayable, startingAt: newIdx)
                                         } else {
+                                            if isFiltered {
+                                                filteredQueueTrackIds = [resolved.id]
+                                            } else {
+                                                filteredQueueTrackIds.removeAll()
+                                            }
                                             audioEngine.setQueue([resolved], startingAt: 0)
                                         }
                                         if !isFiltered {
@@ -363,12 +385,24 @@ public struct FavoritesListView: View {
         .onDisappear {
             filterTask?.cancel()
             filterTask = nil
+            defocusSearchField()
+        }
+        .onChange(of: coordinator.selectedSection) { _, newSection in
+            if newSection != .favorites {
+                defocusSearchField()
+            }
+        }
+        .onChange(of: coordinator.path) { _, newPath in
+            if !newPath.isEmpty {
+                defocusSearchField()
+            }
         }
         .onChange(of: filterQuery) { _, newQuery in
             filterTask?.cancel()
             let trimmed = newQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
                 recalculateDisplayedTracks()
+                restoreFullFavoritesQueueIfNeeded()
             } else {
                 filterTask = Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 100_000_000)
@@ -407,6 +441,11 @@ public struct FavoritesListView: View {
             let playable = displayedTracks.filter { !$0.isPlaceholder && !$0.isSpacer }
             if !playable.isEmpty {
                 audioEngine.isWaveMode = false
+                if isFiltered {
+                    filteredQueueTrackIds = Set(playable.map(\.id))
+                } else {
+                    filteredQueueTrackIds.removeAll()
+                }
                 audioEngine.setQueue(playable, startingAt: 0)
                 if !isFiltered {
                     attachSequentialLikesContinuation()
@@ -424,8 +463,13 @@ public struct FavoritesListView: View {
     private func shuffleButton(title: String, height: CGFloat) -> some View {
         Button {
             if !filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                audioEngine.playShuffled(displayedTracks)
+                let playable = displayedTracks.filter { !$0.isPlaceholder && !$0.isSpacer }
+                if !playable.isEmpty {
+                    filteredQueueTrackIds = Set(playable.map(\.id))
+                    audioEngine.playShuffled(playable)
+                }
             } else {
+                filteredQueueTrackIds.removeAll()
                 Task {
                     let randomTracks = await likesService.fetchRandomLikedTracksForShuffle(limit: 50)
                     audioEngine.playShuffled(randomTracks)
@@ -438,6 +482,78 @@ public struct FavoritesListView: View {
         }
         .buttonStyle(YMGlassPillButtonStyle(primary: false, height: height))
         .disabled(likesService.likedTrackIds.isEmpty && displayedTracks.isEmpty)
+    }
+
+    private func defocusSearchField() {
+        isSearchFieldFocused = false
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow,
+           WindowState.shared.isValidAppWindow(window),
+           window.firstResponder is NSTextView || window.firstResponder is NSTextField {
+            window.makeFirstResponder(nil)
+        }
+    }
+
+    private func restoreFullFavoritesQueueIfNeeded() {
+        guard !audioEngine.isWaveMode,
+              !audioEngine.isRemoteControlled,
+              let currentTrack = audioEngine.currentTrack,
+              !filteredQueueTrackIds.isEmpty,
+              filteredQueueTrackIds.contains(currentTrack.id),
+              audioEngine.queue.allSatisfy({ filteredQueueTrackIds.contains($0.id) }) else {
+            filteredQueueTrackIds.removeAll()
+            likesService.pruneSearchCatalogIfNeeded()
+            return
+        }
+
+        filteredQueueTrackIds.removeAll()
+
+        Task { @MainActor in
+            guard self.filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !audioEngine.isWaveMode,
+                  !audioEngine.isRemoteControlled,
+                  audioEngine.currentTrack?.id == currentTrack.id else {
+                likesService.pruneSearchCatalogIfNeeded()
+                return
+            }
+
+            if audioEngine.isShuffleEnabled {
+                let randomTracks = await likesService.fetchMoreRandomLikedTracksForShuffle(
+                    excludingIds: [currentTrack.id],
+                    limit: 50
+                )
+                guard self.filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      !audioEngine.isWaveMode,
+                      !audioEngine.isRemoteControlled,
+                      audioEngine.currentTrack?.id == currentTrack.id else {
+                    likesService.pruneSearchCatalogIfNeeded()
+                    return
+                }
+                audioEngine.replaceQueuePreservingCurrentTrack([currentTrack] + randomTracks, currentIndex: 0)
+                attachShuffledLikesContinuation()
+            } else if let slice = await likesService.buildPlaybackSliceAround(track: currentTrack) {
+                guard self.filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      !audioEngine.isWaveMode,
+                      !audioEngine.isRemoteControlled,
+                      audioEngine.currentTrack?.id == currentTrack.id else {
+                    likesService.pruneSearchCatalogIfNeeded()
+                    return
+                }
+                audioEngine.replaceQueuePreservingCurrentTrack(slice.tracks, currentIndex: slice.startIndex)
+                var offset = slice.nextOffset
+                let likes = likesService
+                audioEngine.attachQueueContinuation { existingIds in
+                    let result = await likes.loadNextLikedTracksFromOffset(
+                        offset,
+                        excludingIds: existingIds,
+                        batchSize: 50
+                    )
+                    offset = result.nextOffset
+                    return result.tracks
+                }
+            }
+
+            likesService.pruneSearchCatalogIfNeeded()
+        }
     }
 
     private func attachSequentialLikesContinuation() {

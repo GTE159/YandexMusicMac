@@ -321,6 +321,137 @@ public final class LikesService {
         return collectNewTracks()
     }
 
+    private func buildLoadedTracksMap() -> [String: YMTrack] {
+        var map: [String: YMTrack] = [:]
+        map.reserveCapacity(likedTracks.count + searchCatalog.count)
+        for track in likedTracks where !track.isPlaceholder && !track.isSpacer {
+            map[extractCleanId(from: track.id)] = track
+        }
+        for track in searchCatalog where !track.isPlaceholder && !track.isSpacer {
+            let cleanId = extractCleanId(from: track.id)
+            if map[cleanId] == nil {
+                map[cleanId] = track
+            }
+        }
+        return map
+    }
+
+    /// Builds a playback queue slice `[max(0, pos - backCount) ..< min(allLikedItems.count, pos + aheadCount)]`
+    /// around `track` in `allLikedItems`, hydrating any missing IDs via `networkClient.fetchTracks`.
+    public func buildPlaybackSliceAround(
+        track: YMTrack,
+        backCount: Int = 15,
+        aheadCount: Int = 50
+    ) async -> (tracks: [YMTrack], startIndex: Int, nextOffset: Int)? {
+        if allLikedItems.isEmpty {
+            try? await syncLikes()
+        }
+        let targetCleanId = extractCleanId(from: track.id)
+        guard let pos = allLikedItems.firstIndex(where: { extractCleanId(from: $0.id) == targetCleanId }) else {
+            return nil
+        }
+
+        let start = max(0, pos - max(0, backCount))
+        let end = min(allLikedItems.count, pos + max(1, aheadCount))
+        let slice = Array(allLikedItems[start..<end])
+
+        var resolvedMap = buildLoadedTracksMap()
+        if !track.isPlaceholder && !track.isSpacer {
+            resolvedMap[targetCleanId] = track
+        }
+
+        let missingIds = slice.compactMap { item -> String? in
+            let cleanId = extractCleanId(from: item.id)
+            guard resolvedMap[cleanId] == nil, !unresolvableTrackIds.contains(cleanId) else { return nil }
+            return cleanId
+        }
+
+        if !missingIds.isEmpty {
+            var idx = 0
+            while idx < missingIds.count {
+                let batchEnd = min(idx + 50, missingIds.count)
+                let batch = Array(missingIds[idx..<batchEnd])
+                if let fetched = try? await networkClient.fetchTracks(trackIds: batch) {
+                    for fetchedTrack in fetched {
+                        resolvedMap[extractCleanId(from: fetchedTrack.id)] = fetchedTrack
+                    }
+                }
+                idx = batchEnd
+            }
+        }
+
+        var assembled: [YMTrack] = []
+        assembled.reserveCapacity(slice.count)
+        var startIndex: Int?
+        for item in slice {
+            let cleanId = extractCleanId(from: item.id)
+            if cleanId == targetCleanId {
+                startIndex = assembled.count
+                assembled.append(resolvedMap[cleanId] ?? track)
+            } else if let hydrated = resolvedMap[cleanId], hydrated.available != false {
+                assembled.append(hydrated)
+            }
+        }
+
+        guard let resolvedStartIndex = startIndex else { return nil }
+        return (tracks: assembled, startIndex: resolvedStartIndex, nextOffset: end)
+    }
+
+    /// Sequentially loads the next batch of liked tracks starting strictly from `offset` in `allLikedItems`.
+    public func loadNextLikedTracksFromOffset(
+        _ offset: Int,
+        excludingIds: Set<String>,
+        batchSize: Int = 50
+    ) async -> (tracks: [YMTrack], nextOffset: Int) {
+        if allLikedItems.isEmpty {
+            try? await syncLikes()
+        }
+        guard offset < allLikedItems.count else {
+            return ([], allLikedItems.count)
+        }
+
+        var cursor = max(0, offset)
+        var resolvedMap = buildLoadedTracksMap()
+
+        while cursor < allLikedItems.count {
+            let end = min(cursor + max(1, batchSize), allLikedItems.count)
+            let slice = Array(allLikedItems[cursor..<end])
+            cursor = end
+
+            let candidateItems = slice.filter { item in
+                let cleanId = extractCleanId(from: item.id)
+                return !excludingIds.contains(item.id)
+                    && !excludingIds.contains(item.trackIdentifier)
+                    && !excludingIds.contains(cleanId)
+                    && !unresolvableTrackIds.contains(cleanId)
+            }
+            guard !candidateItems.isEmpty else { continue }
+
+            let missingIds = candidateItems.compactMap { item -> String? in
+                let cleanId = extractCleanId(from: item.id)
+                return resolvedMap[cleanId] == nil ? cleanId : nil
+            }
+            if !missingIds.isEmpty {
+                if let fetched = try? await networkClient.fetchTracks(trackIds: missingIds) {
+                    for fetchedTrack in fetched {
+                        resolvedMap[extractCleanId(from: fetchedTrack.id)] = fetchedTrack
+                    }
+                }
+            }
+
+            let tracks = candidateItems.compactMap { item -> YMTrack? in
+                let cleanId = extractCleanId(from: item.id)
+                guard let track = resolvedMap[cleanId], track.available != false else { return nil }
+                return track
+            }
+            if !tracks.isEmpty {
+                return (tracks, cursor)
+            }
+        }
+
+        return ([], cursor)
+    }
+
     /// Loads a batch of tracks around the specified trackId as user scrolls past placeholder rows
     public func loadBatchIfNeeded(forTrackId trackId: String) {
         guard let index = likedTracks.firstIndex(where: { $0.id == trackId }) else { return }

@@ -436,17 +436,19 @@ public final class FlowSyncCoordinator {
 
         ImagePipeline.shared.peerCoverFallback = { [weak self] coverUri in
             guard let self else { return nil }
-            let info = await MainActor.run { () -> (supported: Bool, trackId: String, preferL2cap: Bool) in
+            let info = await MainActor.run { () -> (supported: Bool, trackId: String, preferL2cap: Bool, maxDimensionPx: Int) in
                 let supported = self.connectedPeer?.capabilities?.supportsAssetTransfer == true
                 let trackId = self.lastRemoteSnapshot?.currentTrack?.id ?? "cover"
                 let preferL2cap = self.activeChannel == .ble && (self.connectedPeer?.capabilities?.bleL2capPsm ?? 0) > 0
-                return (supported, trackId, preferL2cap)
+                let maxDim = self.activeChannel == .lan ? 600 : 320
+                return (supported, trackId, preferL2cap, maxDim)
             }
             guard info.supported else { return nil }
             return await self.assetManager.fetchCoverFromPeer(
                 trackId: info.trackId,
                 coverUri: coverUri,
-                preferL2cap: info.preferL2cap
+                preferL2cap: info.preferL2cap,
+                maxDimensionPx: info.maxDimensionPx
             )
         }
 
@@ -554,7 +556,7 @@ public final class FlowSyncCoordinator {
         // Cover / CoverThumb
         let tryL2cap = (channel == .ble && request.preferL2cap && composite != nil)
         if tryL2cap, let composite {
-            if let prepared = await assetManager.prepareCoverForRequest(request, isBleWithoutL2cap: false) {
+            if let prepared = await assetManager.prepareCoverForRequest(request, channel: .bleL2cap) {
                 let meta = L2capAssetMeta(
                     requestId: request.requestId,
                     kind: request.kind,
@@ -581,7 +583,7 @@ public final class FlowSyncCoordinator {
                 }
             }
             // Fallback to 192px <= 14 KB over BLE GATT if L2CAP is not open
-            if let gattPrepared = await assetManager.prepareCoverForRequest(request, isBleWithoutL2cap: true) {
+            if let gattPrepared = await assetManager.prepareCoverForRequest(request, channel: .bleGatt) {
                 try? await sendEnvelope(
                     payload: .assetResponse(
                         AssetResponsePayload(
@@ -615,8 +617,8 @@ public final class FlowSyncCoordinator {
             return
         }
 
-        let isBleFallback = (channel == .ble)
-        guard let prepared = await assetManager.prepareCoverForRequest(request, isBleWithoutL2cap: isBleFallback) else {
+        let transferChannel: FlowSyncAssetManager.AssetTransferChannel = (channel == .ble) ? .bleGatt : .lan
+        guard let prepared = await assetManager.prepareCoverForRequest(request, channel: transferChannel) else {
             try? await sendEnvelope(
                 payload: .assetResponse(
                     AssetResponsePayload(
