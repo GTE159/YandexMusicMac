@@ -2,15 +2,13 @@ import SwiftUI
 import AppKit
 
 /// Chart (Чарт) view showing the Top 100 most popular tracks in Yandex Music with positions, shifts, and rich actions.
+/// Uses pure AppKit `NativeTrackTableView` with `NativeTrackChartBadge` rank/shift indicators.
 public struct ChartView: View {
     @UIState private var chartItems: [YMChartItem] = []
-    @UIState private var cachedChartEntries: [(item: YMChartItem, track: YMTrack)] = []
     @UIState private var cachedChartTracks: [YMTrack] = []
+    @UIState private var cachedChartBadges: [NativeTrackChartBadge] = []
     @UIState private var isLoading = true
     @UIState private var errorMessage: String? = nil
-    @UIState private var selectedTrackId: String? = nil
-    @UIState private var lastClickedTrackId: String? = nil
-    @UIState private var lastClickTimestamp: TimeInterval = 0
     @UIState private var isScrolled = false
 
     @UIState private var audioEngine = AudioPlayerEngine.shared
@@ -27,11 +25,14 @@ public struct ChartView: View {
         return chartItems.compactMap(\.track)
     }
 
+    private var isAbovePlayerLyricsVisible: Bool {
+        coordinator.isLyricsPresented && coordinator.lyricsPosition == .abovePlayer
+    }
+
     public var body: some View {
-        let currentTrackId = audioEngine.currentTrack?.id
-        let isEnginePlaying = audioEngine.isPlaying
         let isCompactWidth = windowState.isCompactWidth
         let isMiniWidth = windowState.isMiniWidth
+        let bottomInset = NativeTrackRowMetrics.bottomInset(isAbovePlayerLyricsVisible: isAbovePlayerLyricsVisible)
 
         Group {
             if isLoading {
@@ -58,7 +59,31 @@ public struct ChartView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView(.vertical) {
+                NativeTrackTableView(
+                    tracks: chartTracks,
+                    showAlbum: true,
+                    isCompactWidth: isCompactWidth,
+                    isMiniWidth: isMiniWidth,
+                    themeKey: YMTheme.themeRevisionKey,
+                    horizontalPadding: NativeTrackRowMetrics.defaultHorizontalPadding,
+                    topScrollerInset: 42,
+                    bottomInset: bottomInset,
+                    chartBadges: cachedChartBadges,
+                    onPlayTrack: { track in
+                        audioEngine.isWaveMode = false
+                        if let index = chartTracks.firstIndex(where: { $0.id == track.id }) {
+                            audioEngine.assignQueue(chartTracks, startingAt: index)
+                        }
+                    },
+                    onScrollOffsetChange: { scrollY in
+                        let threshold: CGFloat = 64
+                        let hysteresis: CGFloat = 6
+                        let next = isScrolled ? (scrollY > threshold - hysteresis) : (scrollY > threshold + hysteresis)
+                        if next != isScrolled {
+                            isScrolled = next
+                        }
+                    }
+                ) {
                     VStack(alignment: .leading, spacing: 0) {
                         // Top Header (adaptive for narrow 440pt windows)
                         ViewThatFits(in: .horizontal) {
@@ -81,92 +106,18 @@ public struct ChartView: View {
                         .padding(.top, windowState.topChromeContentPadding)
                         .padding(.bottom, 16)
 
-                        // Table Column Headers
-                        HStack(spacing: isMiniWidth ? 8 : 12) {
-                            Text("#")
-                                .frame(width: isMiniWidth ? 40 : 48, alignment: .center)
-
-                            Color.clear
-                                .frame(width: 40)
-
-                            Text("ТРЕК")
-                                .frame(minWidth: isMiniWidth ? 100 : 180, alignment: .leading)
-
-                            Spacer()
-
-                            if !isCompactWidth {
-                                Text("АЛЬБОМ")
-                                    .frame(width: 180, alignment: .leading)
-                            }
-
-                            Color.clear
-                                .frame(width: isMiniWidth ? 28 : 32)
-
-                            Text("ВРЕМЯ")
-                                .frame(width: isMiniWidth ? 42 : 50, alignment: .trailing)
-                        }
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(YMTheme.fg40)
-                        .padding(.horizontal, isMiniWidth ? 18 : 24)
-                        .padding(.bottom, 8)
-
-                        Divider()
-                            .overlay(YMTheme.border)
-                            .padding(.horizontal, 24)
-                            .padding(.bottom, 6)
-
-                        LazyVStack(spacing: 2) {
-                            ForEach(cachedChartEntries.indices, id: \.self) { index in
-                                let entry = cachedChartEntries[index]
-                                let isCurrent = currentTrackId == entry.track.id
-                                let rowHoverId = "chart_\(index)_\(entry.track.id)"
-                                ChartTrackRow(
-                                    item: entry.item,
-                                    track: entry.track,
-                                    index: index,
-                                    rowHoverId: rowHoverId,
-                                    isCurrentTrack: isCurrent,
-                                    isPlaying: isCurrent && isEnginePlaying,
-                                    isSelected: selectedTrackId == entry.track.id,
-                                    isCompactWidth: isCompactWidth,
-                                    isMiniWidth: isMiniWidth,
-                                    themeKey: YMTheme.themeRevisionKey,
-                                    onPlay: {
-                                        selectedTrackId = entry.track.id
-                                        audioEngine.isWaveMode = false
-                                        audioEngine.assignQueue(chartTracks, startingAt: index)
-                                    },
-                                    onTapRow: {
-                                        handleRowTap(track: entry.track, index: index)
-                                    },
-                                    onArtistSelect: { artist in
-                                        coordinator.navigate(to: .artist(id: artist.id, name: artist.name))
-                                    },
-                                    onAlbumSelect: { album in
-                                        coordinator.navigate(to: .album(id: album.id, title: album.title))
-                                    },
-                                    onShowLyrics: {
-                                        coordinator.showLyrics(for: entry.track)
-                                    }
-                                )
-                                .equatable()
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 90)
-                    }
-                    .background(alignment: .top) {
-                        if #unavailable(macOS 15.0) {
-                            YMScrollTopSentinel(
-                                coordinateSpaceName: "chart_scroll",
-                                threshold: 64,
-                                isScrolled: $isScrolled
+                        if !chartTracks.isEmpty {
+                            NativeTrackTableHeaderRow(
+                                showAlbum: true,
+                                isCompactWidth: isCompactWidth,
+                                isMiniWidth: isMiniWidth,
+                                horizontalPadding: NativeTrackRowMetrics.defaultHorizontalPadding,
+                                isChartStyle: true
                             )
                         }
                     }
                 }
-                .ymTrackScrollOffset(threshold: 64, isScrolled: $isScrolled)
-                .coordinateSpace(name: "chart_scroll")
+                .ignoresSafeArea(.container, edges: .bottom)
                 .overlay(alignment: .top) {
                     YMStickyTopBar(title: "Чарт", isVisible: isScrolled)
                 }
@@ -211,22 +162,6 @@ public struct ChartView: View {
         .buttonStyle(YMGlassPillButtonStyle(primary: true, height: height))
     }
 
-    private func handleRowTap(track: YMTrack, index: Int) {
-        let now = ProcessInfo.processInfo.systemUptime
-        let clickCount = NSApp?.currentEvent?.clickCount ?? 1
-        let isDouble = clickCount >= 2
-            || (selectedTrackId == track.id
-                && lastClickedTrackId == track.id
-                && (now - lastClickTimestamp) <= NSEvent.doubleClickInterval)
-        selectedTrackId = track.id
-        lastClickedTrackId = track.id
-        lastClickTimestamp = now
-        if isDouble {
-            audioEngine.isWaveMode = false
-            audioEngine.assignQueue(chartTracks, startingAt: index)
-        }
-    }
-
     private func loadChart() {
         isLoading = true
         errorMessage = nil
@@ -238,10 +173,16 @@ public struct ChartView: View {
                     return (item: item, track: track)
                 }
                 let tracks = validEntries.map(\.track)
+                let badges = validEntries.enumerated().map { index, entry in
+                    NativeTrackChartBadge(
+                        position: entry.item.chart?.position ?? (index + 1),
+                        progress: entry.item.chart?.progress
+                    )
+                }
                 await MainActor.run {
                     self.chartItems = items
-                    self.cachedChartEntries = validEntries
                     self.cachedChartTracks = tracks
+                    self.cachedChartBadges = badges
                     self.isLoading = false
                 }
             } catch {
@@ -251,347 +192,5 @@ public struct ChartView: View {
                 }
             }
         }
-    }
-}
-
-// MARK: - Chart Track Row
-
-private struct ChartPlayingCoverOverlay: View {
-    let isPlaying: Bool
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 6)
-                .fill(Color.black.opacity(0.6))
-                .frame(width: 40, height: 40)
-
-            YMPlayingEqualizerView(color: YMTheme.accent, barWidth: 2.5, maxHeight: 15, isPlaying: isPlaying)
-        }
-        .frame(width: 40, height: 40)
-    }
-}
-
-extension ChartPlayingCoverOverlay: @preconcurrency Equatable {
-    static func == (lhs: ChartPlayingCoverOverlay, rhs: ChartPlayingCoverOverlay) -> Bool {
-        lhs.isPlaying == rhs.isPlaying
-    }
-}
-
-private struct ChartRowBackgroundOverlay: View {
-    let rowHoverId: String
-    let isSelected: Bool
-    let isCurrentTrack: Bool
-
-    var body: some View {
-        let isHovered = TrackHoverManager.shared.state(for: rowHoverId).isHovered
-        ZStack(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(
-                    isSelected
-                        ? YMTheme.surfaceComponentHover
-                        : (isCurrentTrack
-                            ? YMTheme.accent.opacity(YMTheme.isLight ? 0.12 : 0.09)
-                            : (isHovered ? YMTheme.surfaceComponent : Color.clear))
-                )
-
-            if isCurrentTrack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(YMTheme.accent.opacity(0.24), lineWidth: 1)
-            }
-        }
-    }
-}
-
-private struct ChartRowCoverView: View {
-    let track: YMTrack
-    let rowHoverId: String
-    let isCurrentTrack: Bool
-    let isPlaying: Bool
-    let onPlayAction: () -> Void
-
-    var body: some View {
-        let isHovered = TrackHoverManager.shared.state(for: rowHoverId).isHovered
-        Button {
-            onPlayAction()
-        } label: {
-            ZStack {
-                CachedCoverImage(
-                    coverUri: track.effectiveCoverUri,
-                    size: .small,
-                    displaySize: 40,
-                    cornerRadius: 6
-                )
-
-                if isHovered {
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(Color.black.opacity(0.55))
-                        .frame(width: 40, height: 40)
-
-                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                        .foregroundColor(isCurrentTrack ? YMTheme.accent : Color.white)
-                        .font(.system(size: isCurrentTrack ? 14 : 13, weight: isCurrentTrack ? .bold : .regular))
-                } else if isCurrentTrack {
-                    ChartPlayingCoverOverlay(isPlaying: isPlaying)
-                }
-            }
-            .frame(width: 40, height: 40)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(isPlaying ? "Пауза" : "Воспроизвести трек")
-    }
-}
-
-private struct ChartTrackRow: View {
-    let item: YMChartItem
-    let track: YMTrack
-    let index: Int
-    let rowHoverId: String
-    let isCurrentTrack: Bool
-    let isPlaying: Bool
-    let isSelected: Bool
-    let isCompactWidth: Bool
-    let isMiniWidth: Bool
-    let themeKey: String
-    let onPlay: () -> Void
-    let onTapRow: () -> Void
-    let onArtistSelect: (YMArtist) -> Void
-    let onAlbumSelect: (YMAlbum) -> Void
-    let onShowLyrics: () -> Void
-
-    private let hoverManager = TrackHoverManager.shared
-
-    private var position: Int {
-        item.chart?.position ?? (index + 1)
-    }
-
-    private func triggerPlaybackAction() {
-        if isCurrentTrack {
-            AudioPlayerEngine.shared.togglePlayPause()
-        } else {
-            onPlay()
-        }
-    }
-
-    var body: some View {
-        HStack(spacing: isMiniWidth ? 8 : 12) {
-            rankView
-            coverAndPlayView
-            titleAndArtistsView
-            Spacer(minLength: 4)
-            if !isCompactWidth {
-                albumView
-            }
-            likeButtonView
-            durationView
-        }
-        .padding(.vertical, 6)
-        .padding(.horizontal, isMiniWidth ? 6 : 10)
-        .background(
-            ZStack(alignment: .leading) {
-                ChartRowBackgroundOverlay(
-                    rowHoverId: rowHoverId,
-                    isSelected: isSelected,
-                    isCurrentTrack: isCurrentTrack
-                )
-                TrackHoverAnchor(trackId: rowHoverId)
-            }
-        )
-        .contentShape(Rectangle())
-        .onAppear {
-            hoverManager.rowDidAppear(trackId: rowHoverId)
-            TrackAIMetadataStore.shared.prefetch(trackId: track.id)
-        }
-        .onDisappear {
-            hoverManager.rowDidDisappear(trackId: rowHoverId)
-            TrackAIMetadataStore.shared.cancelPrefetch(trackId: track.id)
-        }
-        .onTapGesture {
-            onTapRow()
-        }
-        .contextMenu {
-            rowContextMenu
-        }
-    }
-
-    @ViewBuilder
-    private var rankView: some View {
-        HStack(spacing: isMiniWidth ? 2 : 3) {
-            if position <= 3 {
-                Text("\(position)")
-                    .font(.system(size: isMiniWidth ? 13 : 14, weight: .bold).monospacedDigit())
-                    .foregroundColor(YMTheme.accent)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                    .frame(width: isMiniWidth ? 24 : 28, alignment: .trailing)
-            } else {
-                Text("\(position)")
-                    .font(.system(size: isMiniWidth ? 12 : 13, weight: isCurrentTrack ? .bold : .medium).monospacedDigit())
-                    .foregroundStyle(isCurrentTrack ? YMTheme.accent : YMTheme.fg60)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                    .frame(width: isMiniWidth ? 24 : 28, alignment: .trailing)
-            }
-
-            shiftIndicator
-                .frame(width: isMiniWidth ? 12 : 14, alignment: .center)
-        }
-        .frame(width: isMiniWidth ? 40 : 48)
-    }
-
-    @ViewBuilder
-    private var coverAndPlayView: some View {
-        ChartRowCoverView(
-            track: track,
-            rowHoverId: rowHoverId,
-            isCurrentTrack: isCurrentTrack,
-            isPlaying: isPlaying,
-            onPlayAction: triggerPlaybackAction
-        )
-    }
-
-    @ViewBuilder
-    private var titleAndArtistsView: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            YMTrackTitleWithOfflineBadge(
-                title: track.displayTitle,
-                trackId: track.id,
-                isCurrentTrack: isCurrentTrack
-            )
-
-            if !track.artists.isEmpty {
-                let artistsToDisplay = Array(track.artists.prefix(4))
-                HStack(spacing: 4) {
-                    ForEach(artistsToDisplay) { artist in
-                        YMHoverLinkText(
-                            text: artist.name,
-                            font: .system(size: 12),
-                            baseColor: YMTheme.fg60,
-                            hoverColor: YMTheme.fg
-                        ) {
-                            onArtistSelect(artist)
-                        }
-
-                        if artist.id != artistsToDisplay.last?.id {
-                            Text("•")
-                                .font(.system(size: 8))
-                                .foregroundStyle(YMTheme.fg40)
-                        }
-                    }
-                }
-                .clipped()
-            } else {
-                Text(track.artistsString)
-                    .font(.system(size: 12))
-                    .foregroundStyle(YMTheme.fg60)
-                    .lineLimit(1)
-            }
-        }
-        .frame(minWidth: isMiniWidth ? 100 : 180, alignment: .leading)
-    }
-
-    @ViewBuilder
-    private var albumView: some View {
-        if let album = track.albums.first {
-            YMHoverLinkText(
-                text: album.title,
-                font: .system(size: 12),
-                baseColor: YMTheme.fg60,
-                hoverColor: YMTheme.fg
-            ) {
-                onAlbumSelect(album)
-            }
-            .frame(width: 180, alignment: .leading)
-        } else {
-            Color.clear
-                .frame(width: 180)
-        }
-    }
-
-    @ViewBuilder
-    private var likeButtonView: some View {
-        YMLikeHeartButton(track: track, buttonWidth: isMiniWidth ? 28 : 32)
-    }
-
-    @ViewBuilder
-    private var durationView: some View {
-        Text(track.formattedDuration)
-            .font(.system(size: 12).monospacedDigit())
-            .foregroundStyle(YMTheme.fg40)
-            .frame(width: isMiniWidth ? 42 : 50, alignment: .trailing)
-    }
-
-    @ViewBuilder
-    private var rowContextMenu: some View {
-        Button("Воспроизвести сейчас") {
-            onPlay()
-        }
-        Button("Воспроизвести следующим") {
-            AudioPlayerEngine.shared.insertNext(track)
-        }
-        Button("Добавить в конец очереди") {
-            AudioPlayerEngine.shared.addToQueue([track])
-        }
-        Divider()
-        Button("Запустить Мою волну по треку") {
-            AudioPlayerEngine.shared.startWave(forTrack: track)
-        }
-        ForEach(track.artists) { artist in
-            Button("Перейти к исполнителю: \(artist.name)") {
-                onArtistSelect(artist)
-            }
-        }
-        if let album = track.albums.first {
-            Button("Перейти к альбому: \(album.title)") {
-                onAlbumSelect(album)
-            }
-        }
-        Button("Показать текст песни") {
-            onShowLyrics()
-        }
-        Divider()
-        AddToPlaylistContextMenu(track: track)
-        OfflineDownloadContextMenuItem(track: track)
-        LikeContextMenuItem(track: track)
-        TrackAICreditsContextMenuItem(trackId: track.id)
-    }
-
-    @ViewBuilder
-    private var shiftIndicator: some View {
-        if let chart = item.chart {
-            switch chart.progress {
-            case "up":
-                Image(systemName: "triangle.fill")
-                    .font(.system(size: 7))
-                    .foregroundColor(.green)
-            case "down":
-                Image(systemName: "triangle.fill")
-                    .font(.system(size: 7))
-                    .rotationEffect(.degrees(180))
-                    .foregroundColor(.red)
-            case "new":
-                Text("★")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundColor(.orange)
-            default:
-                Text("•")
-                    .font(.system(size: 8))
-                    .foregroundStyle(YMTheme.fg40)
-            }
-        }
-    }
-}
-
-extension ChartTrackRow: @preconcurrency Equatable {
-    static func == (lhs: ChartTrackRow, rhs: ChartTrackRow) -> Bool {
-        lhs.track.id == rhs.track.id &&
-        lhs.index == rhs.index &&
-        lhs.rowHoverId == rhs.rowHoverId &&
-        lhs.isCurrentTrack == rhs.isCurrentTrack &&
-        lhs.isPlaying == rhs.isPlaying &&
-        lhs.isSelected == rhs.isSelected &&
-        lhs.isCompactWidth == rhs.isCompactWidth &&
-        lhs.isMiniWidth == rhs.isMiniWidth &&
-        lhs.themeKey == rhs.themeKey
     }
 }

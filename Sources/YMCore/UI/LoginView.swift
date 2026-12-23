@@ -52,7 +52,7 @@ public struct LoginView: View {
     public init() {}
 
     public var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
+        List {
             VStack(spacing: 22) {
                 // Header & Logo with soft accent glow (window draggable)
                 headerSection
@@ -103,7 +103,10 @@ public struct LoginView: View {
             .padding(.horizontal, 24)
             .padding(.bottom, 28)
             .frame(maxWidth: .infinity)
+            .ymCleanListRow()
         }
+        .ymCleanListStyle()
+        .scrollIndicators(.hidden)
         .ymScreenBackground()
         .frame(minWidth: 440, minHeight: 320)
         .onAppear {

@@ -80,9 +80,14 @@ public struct CachedCoverImage: View {
             }
             let image = await ImagePipeline.shared.image(for: coverUri, size: size)
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.14)) {
+            if TrackHoverManager.shared.isScrollSuppressed {
                 loadedImage = image
                 loadedTaskID = targetID
+            } else {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    loadedImage = image
+                    loadedTaskID = targetID
+                }
             }
         }
     }

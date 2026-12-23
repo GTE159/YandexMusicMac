@@ -20,9 +20,9 @@ public struct SettingsView: View {
     public init() {}
 
     public var body: some View {
-        ScrollView(.vertical) {
+        List {
+            // Header
             VStack(alignment: .leading, spacing: 24) {
-                // Header
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Настройки")
                         .font(.system(size: 28, weight: .bold))
@@ -36,9 +36,13 @@ public struct SettingsView: View {
 
                 Divider()
                     .overlay(YMTheme.border)
+            }
+            .listRowInsets(EdgeInsets(top: 0, leading: 24, bottom: 24, trailing: 24))
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
 
-                // Section 0: Appearance & Theme
-                settingsCard(title: "Внешний вид") {
+            // Section 0: Appearance & Theme
+            settingsCard(title: "Внешний вид") {
                     VStack(spacing: 8) {
                         ForEach(YMAppTheme.allCases) { theme in
                             let isSelected = themeManager.currentTheme == theme
@@ -109,12 +113,15 @@ public struct SettingsView: View {
                             }
                             .buttonStyle(.plain)
                         }
-                    }
-                    .frame(maxWidth: 460)
                 }
+                .frame(maxWidth: 460)
+            }
+            .listRowInsets(EdgeInsets(top: 0, leading: 24, bottom: 24, trailing: 24))
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
 
-                // Section 0.5: Lyrics & Karaoke Position
-                settingsCard(title: "Текст песен и караоке") {
+            // Section 0.5: Lyrics & Karaoke Position
+            settingsCard(title: "Текст песен и караоке") {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Расположение субтитров во время воспроизведения трека:")
                             .font(.system(size: 12))
@@ -173,13 +180,16 @@ public struct SettingsView: View {
                                 .buttonStyle(.plain)
                             }
                         }
-                        .frame(maxWidth: 440)
-                    }
+                    .frame(maxWidth: 440)
                 }
+            }
+            .listRowInsets(EdgeInsets(top: 0, leading: 24, bottom: 24, trailing: 24))
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
 
-                // Section 1: User Account Card
-                if let user = authService.currentUser {
-                    settingsCard(title: "Аккаунт Яндекс") {
+            // Section 1: User Account Card
+            if let user = authService.currentUser {
+                settingsCard(title: "Аккаунт Яндекс") {
                         HStack(spacing: 16) {
                             Image(systemName: "person.crop.circle.fill")
                                 .font(.system(size: 44))
@@ -224,13 +234,16 @@ public struct SettingsView: View {
                             Button("Выйти из аккаунта") {
                                 authService.signOut()
                             }
-                            .buttonStyle(YMGlassPillButtonStyle(primary: false, height: 30))
-                        }
+                        .buttonStyle(YMGlassPillButtonStyle(primary: false, height: 30))
                     }
                 }
+                .listRowInsets(EdgeInsets(top: 0, leading: 24, bottom: 24, trailing: 24))
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+            }
 
-                // Section 2: Audio & Streaming Quality Card
-                settingsCard(title: "Качество звука и стриминг") {
+            // Section 2: Audio & Streaming Quality Card
+            settingsCard(title: "Качество звука и стриминг") {
                     VStack(alignment: .leading, spacing: 16) {
                         ViewThatFits(in: .horizontal) {
                             HStack(spacing: 12) {
@@ -388,22 +401,31 @@ public struct SettingsView: View {
                                     .foregroundStyle(YMTheme.fg40)
                             }
                         }
-                        .toggleStyle(.checkbox)
-                    }
+                    .toggleStyle(.checkbox)
                 }
+            }
+            .listRowInsets(EdgeInsets(top: 0, leading: 24, bottom: 24, trailing: 24))
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
 
-                // Section 2.5: Bit-Perfect / Exclusive CoreAudio HAL Output
-                settingsCard(title: "Вывод звука и Hi-Res (CoreAudio HAL)") {
-                    ExclusiveAudioSettingsCard()
-                }
+            // Section 2.5: Bit-Perfect / Exclusive CoreAudio HAL Output
+            settingsCard(title: "Вывод звука и Hi-Res (CoreAudio HAL)") {
+                ExclusiveAudioSettingsCard()
+            }
+            .listRowInsets(EdgeInsets(top: 0, leading: 24, bottom: 24, trailing: 24))
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
 
-                // Section 2.6: FlowSync v1
-                settingsCard(title: "FlowSync — синхронизация с телефоном") {
-                    FlowSyncSettingsSection()
-                }
+            // Section 2.6: FlowSync v1
+            settingsCard(title: "FlowSync — синхронизация с телефоном") {
+                FlowSyncSettingsSection()
+            }
+            .listRowInsets(EdgeInsets(top: 0, leading: 24, bottom: 24, trailing: 24))
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
 
-                // Section 3: Memory & Cache Optimization Card
-                settingsCard(title: "Память и локальный кэш") {
+            // Section 3: Memory & Cache Optimization Card
+            settingsCard(title: "Память и локальный кэш") {
                     VStack(alignment: .leading, spacing: 16) {
                         Text("Клиент оптимизирован для удержания расхода ОЗУ в пределах 40–65 МБ благодаря аппаратному декодированию ImageIO, ограничению кэшей и изоляции поисковых буферов.")
                             .font(.caption)
@@ -477,31 +499,34 @@ public struct SettingsView: View {
                                 .font(.caption)
                                 .foregroundColor(.green)
                         }
-                    }
-                }
-
-                // Section 3.5: Offline Downloads & Encrypted Cache
-                settingsCard(title: "Оффлайн-режим и скачанное") {
-                    OfflineSettingsCard()
-                }
-
-                // Section 4: My Wave Algorithms & Rotor API Diagnostics (Bottom Card)
-                rotorDiagnosticsCard
-            }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 60)
-            .background(alignment: .top) {
-                if #unavailable(macOS 15.0) {
-                    YMScrollTopSentinel(
-                        coordinateSpaceName: "settings_scroll",
-                        threshold: 48,
-                        isScrolled: $isScrolled
-                    )
                 }
             }
+            .listRowInsets(EdgeInsets(top: 0, leading: 24, bottom: 24, trailing: 24))
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+
+            // Section 3.5: Offline Downloads & Encrypted Cache
+            settingsCard(title: "Оффлайн-режим и скачанное") {
+                OfflineSettingsCard()
+            }
+            .listRowInsets(EdgeInsets(top: 0, leading: 24, bottom: 24, trailing: 24))
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+
+            // Section 4: My Wave Algorithms & Rotor API Diagnostics (Bottom Card)
+            rotorDiagnosticsCard
+                .listRowInsets(EdgeInsets(top: 0, leading: 24, bottom: 24, trailing: 24))
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+
+            Color.clear
+                .frame(height: 60)
+                .listRowInsets(EdgeInsets())
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
         }
+        .ymCleanListStyle()
         .ymTrackScrollOffset(threshold: 48, isScrolled: $isScrolled)
-        .coordinateSpace(name: "settings_scroll")
         .overlay(alignment: .top) {
             YMStickyTopBar(title: "Настройки", isVisible: isScrolled)
         }

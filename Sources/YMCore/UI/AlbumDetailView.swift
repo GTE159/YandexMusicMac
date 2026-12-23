@@ -48,10 +48,38 @@ public struct AlbumDetailView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let album = album {
-                ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        // Hero Header with atmospheric cover glow
-                        let coverSize: CGFloat = windowState.isCompactWidth ? 104 : 160
+                let bottomInset = NativeTrackRowMetrics.bottomInset(
+                    isAbovePlayerLyricsVisible: coordinator.isLyricsPresented && coordinator.lyricsPosition == .abovePlayer
+                )
+                NativeTrackTableView(
+                    tracks: cachedAllTracks,
+                    showAlbum: true,
+                    isCompactWidth: windowState.isCompactWidth,
+                    isMiniWidth: windowState.isMiniWidth,
+                    themeKey: YMTheme.themeRevisionKey,
+                    horizontalPadding: 16,
+                    topScrollerInset: 44,
+                    bottomInset: bottomInset,
+                    onPlayTrack: { selectedTrack in
+                        audioEngine.isWaveMode = false
+                        if let index = cachedAllTracks.firstIndex(where: { $0.id == selectedTrack.id }) {
+                            audioEngine.assignQueue(cachedAllTracks, startingAt: index)
+                        } else {
+                            audioEngine.assignQueue([selectedTrack], startingAt: 0)
+                        }
+                    },
+                    onScrollOffsetChange: { scrollY in
+                        let threshold: CGFloat = 84
+                        let hysteresis: CGFloat = 6
+                        let next = isScrolled ? (scrollY > threshold - hysteresis) : (scrollY > threshold + hysteresis)
+                        if next != isScrolled {
+                            isScrolled = next
+                        }
+                    }
+                ) {
+                    // Hero Header with atmospheric cover glow
+                    let coverSize: CGFloat = windowState.isCompactWidth ? 104 : 160
+                    VStack(spacing: 0) {
                         HStack(alignment: .bottom, spacing: windowState.isCompactWidth ? 16 : 24) {
                             CachedCoverImage(
                                 coverUri: album.coverUri,
@@ -117,41 +145,19 @@ public struct AlbumDetailView: View {
                         .padding(.horizontal, windowState.isMiniWidth ? 16 : 24)
                         .padding(.top, 54)
                         .padding(.bottom, windowState.isCompactWidth ? 14 : 20)
-                        .ymAmbientCoverGlow(coverUri: album.coverUri, opacity: 0.24)
 
-                        Divider()
-                            .overlay(YMTheme.border)
-                            .padding(.horizontal, 24)
-                            .padding(.bottom, 8)
-
-                        // Tracklist Table
-                        TrackTableView(
-                            tracks: cachedAllTracks,
-                            onPlayTrack: { selectedTrack in
-                                audioEngine.isWaveMode = false
-                                if let index = cachedAllTracks.firstIndex(where: { $0.id == selectedTrack.id }) {
-                                    audioEngine.assignQueue(cachedAllTracks, startingAt: index)
-                                } else {
-                                    audioEngine.assignQueue([selectedTrack], startingAt: 0)
-                                }
-                            }
-                        )
-                        .padding(.horizontal, 16)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.bottom, 90)
-                    .background(alignment: .top) {
-                        if #unavailable(macOS 15.0) {
-                            YMScrollTopSentinel(
-                                coordinateSpaceName: "album_detail_scroll",
-                                threshold: 84,
-                                isScrolled: $isScrolled
+                        if !cachedAllTracks.isEmpty {
+                            NativeTrackTableHeaderRow(
+                                showAlbum: true,
+                                isCompactWidth: windowState.isCompactWidth,
+                                isMiniWidth: windowState.isMiniWidth,
+                                horizontalPadding: 16
                             )
                         }
                     }
                 }
-                .ymTrackScrollOffset(threshold: 84, isScrolled: $isScrolled)
-                .coordinateSpace(name: "album_detail_scroll")
+                .ignoresSafeArea(.container, edges: .bottom)
+                .ymAmbientCoverGlow(coverUri: album.coverUri, opacity: 0.24)
             }
         }
         .overlay(alignment: .top) {

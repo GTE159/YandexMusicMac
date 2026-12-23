@@ -254,7 +254,6 @@ private final class CoreAnimationEqualizerNSView: NSView {
             anim.repeatCount = .infinity
             anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             anim.isRemovedOnCompletion = false
-            anim.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 24)
             barLayer.add(anim, forKey: "eqBounce")
         }
     }

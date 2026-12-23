@@ -397,47 +397,22 @@ public struct LyricsSheetView: View {
                     isPlayingThisTrack: isShowingPlayingTrack
                 )
                 .id(currentTrack?.id ?? "")
-                .mask(lyricsEdgeFadeMask)
             } else if let lyrics = supplement?.lyrics, !lyrics.displayText.isEmpty {
                 staticLyricsView(text: lyrics.displayText)
-                    .mask(lyricsEdgeFadeMask)
             } else {
                 emptyView
             }
         }
     }
 
-    private var lyricsEdgeFadeMask: some View {
-        LinearGradient(
-            stops: [
-                .init(color: .clear, location: 0.0),
-                .init(color: .black, location: 0.10),
-                .init(color: .black, location: 0.84),
-                .init(color: .clear, location: 1.0)
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-    }
-
-    // MARK: - Static Lyrics Fallback View
+    // MARK: - Static Lyrics Fallback View (Native AppKit NSScrollView)
 
     @ViewBuilder
     private func staticLyricsView(text: String) -> some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 20) {
-                Color.clear.frame(height: 44)
-                Text(text)
-                    .font(.system(size: 20, weight: .semibold, design: .rounded))
-                    .foregroundStyle(YMTheme.fg80)
-                    .lineSpacing(10)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Color.clear.frame(height: 120)
-            }
-            .padding(.horizontal, 24)
-        }
+        NativeStaticLyricsView(
+            text: text,
+            themeKey: YMTheme.themeRevisionKey
+        )
     }
 
     // MARK: - State Views
@@ -558,11 +533,12 @@ public struct LyricsSheetView: View {
     }
 }
 
-// MARK: - Isolated Synced Karaoke List Subview
+// MARK: - Isolated Synced Karaoke List Subview (Native AppKit NSScrollView)
 
 /// Isolates `activeLineIndex` and `LyricsTimeObserverView` from `LyricsSheetView`,
-/// so advancing to the next lyric line never re-evaluates the backdrop, artwork, or header,
-/// and `Equatable` `KaraokeLineRow`s ensure only the 2 changing lines re-render.
+/// so advancing to the next lyric line never re-evaluates the backdrop, artwork, or header.
+/// Uses a pure AppKit `NSScrollView` + GPU `CAGradientLayer` edge fade mask so scrolling
+/// stays locked at 60/120 FPS across macOS 14–27 without `SwiftUI.HostingScrollView` stutter.
 private struct SyncedKaraokeListView: View {
     let synced: YMSyncedLyrics
     let themeId: String
@@ -570,10 +546,6 @@ private struct SyncedKaraokeListView: View {
     let isPlayingThisTrack: Bool
 
     @UIState private var activeLineIndex: Int?
-    @UIState private var isUserScrollingLyrics = false
-    @UIState private var isInitialScrollPositioned = false
-    @UIState private var resumeAutoScrollTask: Task<Void, Never>? = nil
-    @UIState private var initialScrollTask: Task<Void, Never>? = nil
 
     init(synced: YMSyncedLyrics, themeId: String, themeKey: String, isPlayingThisTrack: Bool) {
         self.synced = synced
@@ -587,117 +559,691 @@ private struct SyncedKaraokeListView: View {
     }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 14) {
-                    Color.clear
-                        .frame(height: 84)
-
-                    ForEach(synced.lines) { line in
-                        let isActive = isPlayingThisTrack && (line.id == activeLineIndex)
-                        let isPast = isPlayingThisTrack && (activeLineIndex != nil) && (line.id < activeLineIndex!)
-
-                        KaraokeLineRow(
-                            line: line,
-                            isActive: isActive,
-                            isPast: isPast,
-                            themeId: themeId,
-                            themeKey: themeKey,
-                            onSelect: {
-                                guard isPlayingThisTrack else { return }
-                                resumeAutoScrollTask?.cancel()
-                                resumeAutoScrollTask = nil
-                                isUserScrollingLyrics = false
-                                AudioPlayerEngine.shared.seek(to: line.time)
-                                activeLineIndex = line.id
-                                withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
-                                    proxy.scrollTo(line.id, anchor: .center)
-                                }
-                            }
-                        )
-                        .equatable()
-                        .id(line.id)
-                    }
-
-                    Color.clear
-                        .frame(height: 160)
-                }
-                .padding(.horizontal, 16)
+        NativeKaraokeScrollView(
+            lines: synced.lines,
+            activeLineIndex: isPlayingThisTrack ? activeLineIndex : nil,
+            isPlayingThisTrack: isPlayingThisTrack,
+            themeKey: "\(themeId)_\(themeKey)",
+            onSelectLine: { line in
+                guard isPlayingThisTrack else { return }
+                AudioPlayerEngine.shared.seek(to: line.time)
+                activeLineIndex = line.id
             }
-            .opacity(isInitialScrollPositioned ? 1 : 0)
-            .background {
-                if isPlayingThisTrack {
-                    LyricsTimeObserverView(
-                        syncedLyrics: synced,
-                        activeLineIndex: $activeLineIndex
-                    )
-                }
+        )
+        .background {
+            if isPlayingThisTrack {
+                LyricsTimeObserverView(
+                    syncedLyrics: synced,
+                    activeLineIndex: $activeLineIndex
+                )
             }
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 2)
-                    .onChanged { _ in
-                        pauseAutoScrollTemporarily()
-                    }
+        }
+    }
+}
+
+// MARK: - Native AppKit Edge Fade Mask Helper
+
+@MainActor
+private func makeLyricsEdgeFadeMask() -> CAGradientLayer {
+    let mask = CAGradientLayer()
+    mask.colors = [
+        NSColor.clear.cgColor,
+        NSColor.black.cgColor,
+        NSColor.black.cgColor,
+        NSColor.clear.cgColor
+    ]
+    mask.locations = [0.0, 0.10, 0.84, 1.0]
+    // Unflipped AppKit layer coordinates: y = 1.0 is top, y = 0.0 is bottom
+    mask.startPoint = CGPoint(x: 0.5, y: 1.0)
+    mask.endPoint = CGPoint(x: 0.5, y: 0.0)
+    return mask
+}
+
+@MainActor
+private final class FlippedLyricsDocumentNSView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+// MARK: - Native AppKit Static Lyrics ScrollView
+
+private struct NativeStaticLyricsView: NSViewRepresentable {
+    let text: String
+    let themeKey: String
+
+    func makeNSView(context: Context) -> StaticLyricsScrollContainerNSView {
+        let container = StaticLyricsScrollContainerNSView()
+        container.update(text: text, themeKey: themeKey)
+        return container
+    }
+
+    func updateNSView(_ nsView: StaticLyricsScrollContainerNSView, context: Context) {
+        nsView.update(text: text, themeKey: themeKey)
+    }
+}
+
+@MainActor
+private final class StaticLyricsScrollContainerNSView: NSView {
+    private let scrollView = NSScrollView()
+    private let documentView = FlippedLyricsDocumentNSView()
+    private let textView = NSTextView()
+    private let fadeMask = makeLyricsEdgeFadeMask()
+
+    private var lastText: String?
+    private var lastThemeKey: String?
+    private var lastLayoutWidth: CGFloat = -1
+
+    private static let roundedSemiboldFont: NSFont = {
+        let base = NSFont.systemFont(ofSize: 20, weight: .semibold)
+        if let desc = base.fontDescriptor.withDesign(.rounded),
+           let rounded = NSFont(descriptor: desc, size: 20) {
+            return rounded
+        }
+        return base
+    }()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.mask = fadeMask
+
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.contentView.drawsBackground = false
+
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.drawsBackground = false
+        textView.backgroundColor = .clear
+        textView.textContainerInset = .zero
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.textContainer?.widthTracksTextView = true
+
+        documentView.addSubview(textView)
+        scrollView.documentView = documentView
+        addSubview(scrollView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fadeMask.frame = bounds
+        CATransaction.commit()
+
+        scrollView.frame = bounds
+        let width = bounds.width
+        guard width > 0 else { return }
+        if abs(lastLayoutWidth - width) > 0.5 {
+            relayoutDocument(width: width)
+        }
+    }
+
+    func update(text: String, themeKey: String) {
+        let textChanged = (lastText != text)
+        guard textChanged || lastThemeKey != themeKey else { return }
+        lastText = text
+        lastThemeKey = themeKey
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 10
+        paragraph.alignment = .left
+        paragraph.lineBreakMode = .byWordWrapping
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: Self.roundedSemiboldFont,
+            .foregroundColor: NSColor(YMTheme.fg80),
+            .paragraphStyle: paragraph
+        ]
+        textView.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: attrs))
+        lastLayoutWidth = -1
+        if bounds.width > 0 {
+            relayoutDocument(width: bounds.width)
+        }
+        if textChanged {
+            scrollView.contentView.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+    }
+
+    private func relayoutDocument(width: CGFloat) {
+        lastLayoutWidth = width
+        let horizontalPadding: CGFloat = 24
+        let topPadding: CGFloat = 44
+        let bottomPadding: CGFloat = 120
+        let textWidth = max(40, width - horizontalPadding * 2)
+        textView.frame = NSRect(x: horizontalPadding, y: topPadding, width: textWidth, height: 10)
+        textView.textContainer?.containerSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
+        if let layoutManager = textView.layoutManager, let textContainer = textView.textContainer {
+            layoutManager.ensureLayout(for: textContainer)
+            let used = layoutManager.usedRect(for: textContainer)
+            let textHeight = ceil(used.height)
+            textView.frame = NSRect(x: horizontalPadding, y: topPadding, width: textWidth, height: textHeight)
+            documentView.frame = NSRect(
+                x: 0,
+                y: 0,
+                width: width,
+                height: topPadding + textHeight + bottomPadding
             )
-            .onReceive(NotificationCenter.default.publisher(for: NSScrollView.willStartLiveScrollNotification)) { _ in
-                pauseAutoScrollTemporarily()
+        }
+    }
+}
+
+// MARK: - Native AppKit Karaoke ScrollView
+
+private struct NativeKaraokeScrollView: NSViewRepresentable {
+    let lines: [SyncedLyricLine]
+    let activeLineIndex: Int?
+    let isPlayingThisTrack: Bool
+    let themeKey: String
+    let onSelectLine: (SyncedLyricLine) -> Void
+
+    func makeNSView(context: Context) -> KaraokeScrollContainerNSView {
+        let container = KaraokeScrollContainerNSView()
+        container.onSelectLine = onSelectLine
+        container.update(
+            lines: lines,
+            activeLineIndex: activeLineIndex,
+            isPlayingThisTrack: isPlayingThisTrack,
+            themeKey: themeKey
+        )
+        return container
+    }
+
+    func updateNSView(_ nsView: KaraokeScrollContainerNSView, context: Context) {
+        nsView.onSelectLine = onSelectLine
+        nsView.update(
+            lines: lines,
+            activeLineIndex: activeLineIndex,
+            isPlayingThisTrack: isPlayingThisTrack,
+            themeKey: themeKey
+        )
+    }
+
+    static func dismantleNSView(_ nsView: KaraokeScrollContainerNSView, coordinator: ()) {
+        nsView.cleanup()
+    }
+}
+
+@MainActor
+private final class KaraokeLineRowNSView: NSView {
+    let line: SyncedLyricLine
+    private let textField = NSTextField(wrappingLabelWithString: "")
+
+    override var isFlipped: Bool { true }
+
+    private var appliedIsActive = false
+    private var appliedIsPast = false
+    private var appliedIsHovered = false
+    private var appliedThemeKey = ""
+    private var appliedScale: CGFloat = -1
+
+    private static let roundedBoldFont: NSFont = {
+        let base = NSFont.systemFont(ofSize: 22, weight: .bold)
+        if let desc = base.fontDescriptor.withDesign(.rounded),
+           let rounded = NSFont(descriptor: desc, size: 22) {
+            return rounded
+        }
+        return base
+    }()
+
+    private static let paragraphStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 5
+        style.alignment = .left
+        style.lineBreakMode = .byWordWrapping
+        return style
+    }()
+
+    init(line: SyncedLyricLine) {
+        self.line = line
+        super.init(frame: .zero)
+        wantsLayer = true
+
+        textField.wantsLayer = true
+        textField.isEditable = false
+        textField.isSelectable = false
+        textField.isBezeled = false
+        textField.drawsBackground = false
+        textField.backgroundColor = .clear
+        textField.maximumNumberOfLines = 0
+        textField.usesSingleLineMode = false
+        textField.cell?.wraps = true
+        textField.attributedStringValue = NSAttributedString(
+            string: line.text,
+            attributes: [
+                .font: Self.roundedBoldFont,
+                .paragraphStyle: Self.paragraphStyle
+            ]
+        )
+        addSubview(textField)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    func measureHeight(forRowWidth rowWidth: CGFloat) -> CGFloat {
+        let horizontalInset: CGFloat = 12
+        let verticalInset: CGFloat = 6
+        let textWidth = max(40, rowWidth - horizontalInset * 2)
+        let attr = textField.attributedStringValue
+        let rect = attr.boundingRect(
+            with: NSSize(width: textWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading]
+        )
+        return ceil(rect.height) + verticalInset * 2
+    }
+
+    func layoutText(width: CGFloat, height: CGFloat) {
+        let horizontalInset: CGFloat = 12
+        let verticalInset: CGFloat = 6
+        textField.frame = NSRect(
+            x: horizontalInset,
+            y: verticalInset,
+            width: max(40, width - horizontalInset * 2),
+            height: max(16, height - verticalInset * 2)
+        )
+        applyScaleTransform(scale: appliedScale > 0 ? appliedScale : 0.94, animated: false, duration: 0)
+    }
+
+    func applyVisualState(
+        isActive: Bool,
+        isPast: Bool,
+        isHovered: Bool,
+        themeKey: String,
+        animated: Bool
+    ) {
+        let stateChanged = (appliedIsActive != isActive)
+            || (appliedIsPast != isPast)
+            || (appliedIsHovered != isHovered)
+            || (appliedThemeKey != themeKey)
+        guard stateChanged else { return }
+
+        let activeChanged = (appliedIsActive != isActive)
+        appliedIsActive = isActive
+        appliedIsPast = isPast
+        appliedIsHovered = isHovered
+        appliedThemeKey = themeKey
+
+        let color: NSColor
+        if isActive {
+            color = NSColor(YMTheme.accent)
+        } else if isPast {
+            color = (YMTheme.isLight ? NSColor(YMTheme.fg) : NSColor.white).withAlphaComponent(0.32)
+        } else if isHovered {
+            color = NSColor(YMTheme.fg).withAlphaComponent(0.92)
+        } else {
+            color = (YMTheme.isLight ? NSColor(YMTheme.fg) : NSColor.white).withAlphaComponent(0.56)
+        }
+
+        let targetScale: CGFloat
+        if isActive {
+            targetScale = 1.0
+        } else if isHovered {
+            targetScale = 0.97
+        } else {
+            targetScale = 0.94
+        }
+
+        textField.attributedStringValue = NSAttributedString(
+            string: line.text,
+            attributes: [
+                .font: Self.roundedBoldFont,
+                .foregroundColor: color,
+                .paragraphStyle: Self.paragraphStyle
+            ]
+        )
+
+        let duration: CFTimeInterval = activeChanged ? 0.22 : 0.14
+        applyScaleTransform(scale: targetScale, animated: animated, duration: duration)
+    }
+
+    private func applyScaleTransform(scale: CGFloat, animated: Bool, duration: CFTimeInterval) {
+        appliedScale = scale
+        guard let tfLayer = textField.layer else { return }
+        let midY = textField.bounds.height * 0.5
+        var target = CATransform3DIdentity
+        target = CATransform3DTranslate(target, 0, midY, 0)
+        target = CATransform3DScale(target, scale, scale, 1)
+        target = CATransform3DTranslate(target, 0, -midY, 0)
+
+        if animated && duration > 0 {
+            let from = tfLayer.presentation()?.transform ?? tfLayer.transform
+            let anim = CABasicAnimation(keyPath: "transform")
+            anim.fromValue = from
+            anim.toValue = target
+            anim.duration = duration
+            anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            tfLayer.add(anim, forKey: "ym.karaoke.scale")
+        } else {
+            tfLayer.removeAnimation(forKey: "ym.karaoke.scale")
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        tfLayer.transform = target
+        CATransaction.commit()
+    }
+}
+
+@MainActor
+private final class KaraokeDocumentNSView: NSView {
+    override var isFlipped: Bool { true }
+
+    var onHoverChanged: ((Int?) -> Void)?
+    var onClickLine: ((SyncedLyricLine) -> Void)?
+    var rowViews: [KaraokeLineRowNSView] = []
+
+    private var trackingAreaRef: NSTrackingArea?
+    private var lastHoveredIndex: Int?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    private func rowIndex(at localPoint: NSPoint) -> Int? {
+        for (idx, row) in rowViews.enumerated() {
+            if row.frame.contains(localPoint) {
+                return idx
             }
-            .onReceive(NotificationCenter.default.publisher(for: NSScrollView.didLiveScrollNotification)) { _ in
-                pauseAutoScrollTemporarily()
+        }
+        return nil
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let idx = rowIndex(at: pt)
+        if idx != lastHoveredIndex {
+            lastHoveredIndex = idx
+            onHoverChanged?(idx)
+            if idx != nil {
+                NSCursor.pointingHand.set()
+            } else {
+                NSCursor.arrow.set()
             }
-            .onChange(of: activeLineIndex) { _, newActiveIndex in
-                guard let id = newActiveIndex, !isUserScrollingLyrics else { return }
-                if !isInitialScrollPositioned {
-                    var noAnim = Transaction()
-                    noAnim.disablesAnimations = true
-                    withTransaction(noAnim) {
-                        proxy.scrollTo(id, anchor: .center)
-                    }
-                    isInitialScrollPositioned = true
-                } else {
-                    withAnimation(.easeInOut(duration: 0.32)) {
-                        proxy.scrollTo(id, anchor: .center)
-                    }
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        resetHover()
+    }
+
+    func resetHover() {
+        if lastHoveredIndex != nil {
+            lastHoveredIndex = nil
+            onHoverChanged?(nil)
+            NSCursor.arrow.set()
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if let idx = rowIndex(at: pt), rowViews.indices.contains(idx) {
+            onClickLine?(rowViews[idx].line)
+        }
+    }
+}
+
+@MainActor
+private final class KaraokeScrollContainerNSView: NSView {
+    var onSelectLine: ((SyncedLyricLine) -> Void)?
+
+    private let scrollView = NSScrollView()
+    private let documentView = KaraokeDocumentNSView()
+    private let fadeMask = makeLyricsEdgeFadeMask()
+
+    private var lines: [SyncedLyricLine] = []
+    private var rowViews: [KaraokeLineRowNSView] = []
+    private var activeLineIndex: Int?
+    private var hoveredRowIndex: Int?
+    private var isPlayingThisTrack = false
+    private var themeKey = ""
+    private var lastLayoutWidth: CGFloat = -1
+    private var isInitialScrollPositioned = false
+    private var isUserScrollingLyrics = false
+    private var resumeAutoScrollTask: Task<Void, Never>?
+    private var scrollObservers: [any NSObjectProtocol] = []
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.mask = fadeMask
+
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.contentView.drawsBackground = false
+        scrollView.documentView = documentView
+        addSubview(scrollView)
+
+        documentView.onHoverChanged = { [weak self] nextHover in
+            guard let self else { return }
+            let oldHover = self.hoveredRowIndex
+            self.hoveredRowIndex = nextHover
+            if let oldHover, self.rowViews.indices.contains(oldHover) {
+                self.updateRowVisual(at: oldHover, animated: true)
+            }
+            if let nextHover, self.rowViews.indices.contains(nextHover) {
+                self.updateRowVisual(at: nextHover, animated: true)
+            }
+        }
+
+        documentView.onClickLine = { [weak self] line in
+            guard let self, self.isPlayingThisTrack else { return }
+            self.resumeAutoScrollTask?.cancel()
+            self.resumeAutoScrollTask = nil
+            self.isUserScrollingLyrics = false
+            self.onSelectLine?(line)
+            self.scrollToLine(id: line.id, animated: true)
+        }
+
+        let startObs = NotificationCenter.default.addObserver(
+            forName: NSScrollView.willStartLiveScrollNotification,
+            object: scrollView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.pauseAutoScrollTemporarily()
+            }
+        }
+        let liveObs = NotificationCenter.default.addObserver(
+            forName: NSScrollView.didLiveScrollNotification,
+            object: scrollView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.pauseAutoScrollTemporarily()
+            }
+        }
+        scrollObservers = [startObs, liveObs]
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    func cleanup() {
+        resumeAutoScrollTask?.cancel()
+        resumeAutoScrollTask = nil
+        documentView.resetHover()
+        for obs in scrollObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        scrollObservers.removeAll()
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fadeMask.frame = bounds
+        CATransaction.commit()
+
+        scrollView.frame = bounds
+        let width = bounds.width
+        guard width > 0 else { return }
+        if abs(lastLayoutWidth - width) > 0.5 {
+            relayoutRows(width: width)
+        }
+        if !isInitialScrollPositioned && lastLayoutWidth > 0 && bounds.height > 0 {
+            if let targetId = activeLineIndex {
+                scrollToLine(id: targetId, animated: false)
+            }
+            isInitialScrollPositioned = true
+        }
+    }
+
+    func update(
+        lines: [SyncedLyricLine],
+        activeLineIndex: Int?,
+        isPlayingThisTrack: Bool,
+        themeKey: String
+    ) {
+        let linesChanged = (self.lines != lines)
+        let activeChanged = (self.activeLineIndex != activeLineIndex)
+        let playingChanged = (self.isPlayingThisTrack != isPlayingThisTrack)
+        let themeChanged = (self.themeKey != themeKey)
+
+        let oldActive = self.activeLineIndex
+        self.lines = lines
+        self.activeLineIndex = activeLineIndex
+        self.isPlayingThisTrack = isPlayingThisTrack
+        self.themeKey = themeKey
+
+        if linesChanged {
+            rebuildRows()
+            lastLayoutWidth = -1
+            isInitialScrollPositioned = false
+            if bounds.width > 0 {
+                relayoutRows(width: bounds.width)
+            }
+        }
+
+        if linesChanged || playingChanged || themeChanged {
+            for idx in rowViews.indices {
+                updateRowVisual(at: idx, animated: false)
+            }
+        } else if activeChanged {
+            if let old = oldActive, let next = activeLineIndex,
+               let oldPos = rowViews.firstIndex(where: { $0.line.id == old }),
+               let nextPos = rowViews.firstIndex(where: { $0.line.id == next }) {
+                let low = min(oldPos, nextPos)
+                let high = max(oldPos, nextPos)
+                for idx in low...high {
+                    updateRowVisual(at: idx, animated: (idx == oldPos || idx == nextPos))
+                }
+            } else {
+                for idx in rowViews.indices {
+                    updateRowVisual(at: idx, animated: true)
                 }
             }
-            .onAppear {
-                guard isPlayingThisTrack else {
-                    isInitialScrollPositioned = true
-                    return
-                }
-                let targetId = activeLineIndex ?? synced.activeLineIndex(for: AudioPlayerEngine.shared.progressTracker.currentTime)
-                var noAnim = Transaction()
-                noAnim.disablesAnimations = true
-                if let id = targetId {
-                    if activeLineIndex != id {
-                        withTransaction(noAnim) {
-                            activeLineIndex = id
-                        }
-                    }
-                    withTransaction(noAnim) {
-                        proxy.scrollTo(id, anchor: .center)
-                    }
-                    initialScrollTask?.cancel()
-                    initialScrollTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 50_000_000)
-                        guard !Task.isCancelled else { return }
-                        var noAnimInner = Transaction()
-                        noAnimInner.disablesAnimations = true
-                        withTransaction(noAnimInner) {
-                            proxy.scrollTo(id, anchor: .center)
-                        }
-                        isInitialScrollPositioned = true
-                    }
-                } else {
-                    isInitialScrollPositioned = true
-                }
+        }
+
+        if (activeChanged || linesChanged),
+           let targetId = activeLineIndex,
+           !isUserScrollingLyrics,
+           lastLayoutWidth > 0,
+           bounds.height > 0 {
+            if !isInitialScrollPositioned {
+                scrollToLine(id: targetId, animated: false)
+                isInitialScrollPositioned = true
+            } else {
+                scrollToLine(id: targetId, animated: true)
             }
-            .onDisappear {
-                initialScrollTask?.cancel()
-                initialScrollTask = nil
-                resumeAutoScrollTask?.cancel()
-                resumeAutoScrollTask = nil
+        }
+    }
+
+    private func rebuildRows() {
+        documentView.resetHover()
+        for row in rowViews {
+            row.removeFromSuperview()
+        }
+        rowViews = lines.map { line in
+            let row = KaraokeLineRowNSView(line: line)
+            documentView.addSubview(row)
+            return row
+        }
+        documentView.rowViews = rowViews
+        hoveredRowIndex = nil
+    }
+
+    private func relayoutRows(width: CGFloat) {
+        lastLayoutWidth = width
+        let horizontalPadding: CGFloat = 16
+        let topPadding: CGFloat = 84
+        let bottomPadding: CGFloat = 160
+        let rowSpacing: CGFloat = 14
+        let rowWidth = max(60, width - horizontalPadding * 2)
+
+        var y = topPadding
+        for (idx, row) in rowViews.enumerated() {
+            let h = row.measureHeight(forRowWidth: rowWidth)
+            row.frame = NSRect(x: horizontalPadding, y: y, width: rowWidth, height: h)
+            row.layoutText(width: rowWidth, height: h)
+            y += h
+            if idx < rowViews.count - 1 {
+                y += rowSpacing
             }
+        }
+        documentView.frame = NSRect(x: 0, y: 0, width: width, height: y + bottomPadding)
+    }
+
+    private func updateRowVisual(at index: Int, animated: Bool) {
+        guard rowViews.indices.contains(index) else { return }
+        let row = rowViews[index]
+        let isActive = isPlayingThisTrack && (row.line.id == activeLineIndex)
+        let isPast = isPlayingThisTrack && (activeLineIndex != nil) && (row.line.id < activeLineIndex!)
+        let isHovered = (hoveredRowIndex == index)
+        row.applyVisualState(
+            isActive: isActive,
+            isPast: isPast,
+            isHovered: isHovered,
+            themeKey: themeKey,
+            animated: animated
+        )
+    }
+
+    private func scrollToLine(id: Int, animated: Bool) {
+        guard let row = rowViews.first(where: { $0.line.id == id }) else { return }
+        let clipView = scrollView.contentView
+        let viewportHeight = clipView.bounds.height
+        guard viewportHeight > 0 else { return }
+        let maxY = max(0, documentView.bounds.height - viewportHeight)
+        let targetY = min(maxY, max(0, row.frame.midY - viewportHeight * 0.5))
+        let targetOrigin = NSPoint(x: 0, y: targetY)
+        if animated {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.34
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                clipView.animator().setBoundsOrigin(targetOrigin)
+            }
+        } else {
+            clipView.scroll(to: targetOrigin)
+            scrollView.reflectScrolledClipView(clipView)
         }
     }
 
@@ -705,11 +1251,11 @@ private struct SyncedKaraokeListView: View {
         guard isPlayingThisTrack else { return }
         isUserScrollingLyrics = true
         resumeAutoScrollTask?.cancel()
-        resumeAutoScrollTask = Task {
+        resumeAutoScrollTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 3_500_000_000)
-            guard !Task.isCancelled else { return }
-            isUserScrollingLyrics = false
-            resumeAutoScrollTask = nil
+            guard let self, !Task.isCancelled else { return }
+            self.isUserScrollingLyrics = false
+            self.resumeAutoScrollTask = nil
         }
     }
 }
@@ -717,8 +1263,6 @@ private struct SyncedKaraokeListView: View {
 // MARK: - Isolated Playback Time Observer
 
 /// Dedicated 0x0 observer view isolating `PlaybackProgressTracker.currentTime` subscriptions.
-/// Updates `activeLineIndex` directly without a global `withAnimation` transaction so only
-/// local row transitions and `proxy.scrollTo` animate.
 private struct LyricsTimeObserverView: View {
     let syncedLyrics: YMSyncedLyrics
     @Binding var activeLineIndex: Int?
@@ -733,78 +1277,6 @@ private struct LyricsTimeObserverView: View {
                     activeLineIndex = newIndex
                 }
             }
-    }
-}
-
-// MARK: - Equatable Karaoke Line Row Subview (Zero Offscreen Shadow Passes)
-
-private struct KaraokeLineRow: View, Equatable {
-    let line: SyncedLyricLine
-    let isActive: Bool
-    let isPast: Bool
-    let themeId: String
-    let themeKey: String
-    let onSelect: () -> Void
-
-    @UIState private var isHovered = false
-
-    nonisolated static func == (lhs: KaraokeLineRow, rhs: KaraokeLineRow) -> Bool {
-        lhs.line == rhs.line
-            && lhs.isActive == rhs.isActive
-            && lhs.isPast == rhs.isPast
-            && lhs.themeId == rhs.themeId
-            && lhs.themeKey == rhs.themeKey
-    }
-
-    // Identical base font metrics guarantee words never re-wrap or clip past trailing bounds
-    private static let baseFont = Font.system(size: 22, weight: .bold, design: .rounded)
-
-    private var textColor: Color {
-        if isActive {
-            return YMTheme.accent
-        } else if isPast {
-            return YMTheme.isLight ? YMTheme.fg.opacity(0.32) : Color.white.opacity(0.32)
-        } else if isHovered {
-            return YMTheme.fg.opacity(0.92)
-        } else {
-            return YMTheme.isLight ? YMTheme.fg.opacity(0.56) : Color.white.opacity(0.56)
-        }
-    }
-
-    private var textScale: CGFloat {
-        if isActive {
-            return 1.0
-        } else if isHovered {
-            return 0.97
-        } else {
-            return 0.94
-        }
-    }
-
-    var body: some View {
-        Button(action: onSelect) {
-            Text(line.text)
-                .font(Self.baseFont)
-                .foregroundStyle(textColor)
-                .multilineTextAlignment(.leading)
-                .lineSpacing(5)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .scaleEffect(textScale, anchor: .leading)
-                .animation(.easeOut(duration: 0.22), value: isActive)
-                .animation(.easeInOut(duration: 0.14), value: isHovered)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { inside in
-            if inside && TrackHoverManager.shared.isScrollSuppressed { return }
-            if isHovered != inside { isHovered = inside }
-        }
-        .onDisappear {
-            if isHovered { isHovered = false }
-        }
     }
 }
 

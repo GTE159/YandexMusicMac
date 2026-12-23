@@ -23,8 +23,37 @@ public struct ArtistDetailView: View {
     }
 
     public var body: some View {
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 28) {
+        let bottomInset = NativeTrackRowMetrics.bottomInset(
+            isAbovePlayerLyricsVisible: coordinator.isLyricsPresented && coordinator.lyricsPosition == .abovePlayer
+        )
+        let activeTracks: [YMTrack] = (briefInfo != nil) ? cachedPopularTracks : []
+
+        NativeTrackTableView(
+            tracks: activeTracks,
+            showAlbum: true,
+            isCompactWidth: windowState.isCompactWidth,
+            isMiniWidth: windowState.isMiniWidth,
+            themeKey: YMTheme.themeRevisionKey,
+            horizontalPadding: NativeTrackRowMetrics.defaultHorizontalPadding,
+            topScrollerInset: 44,
+            bottomInset: bottomInset,
+            onPlayTrack: { track in
+                guard let info = briefInfo else { return }
+                audioEngine.isWaveMode = false
+                if let index = info.popularTracks.firstIndex(where: { $0.id == track.id }) {
+                    audioEngine.assignQueue(info.popularTracks, startingAt: index)
+                }
+            },
+            onScrollOffsetChange: { scrollY in
+                let threshold: CGFloat = 84
+                let hysteresis: CGFloat = 6
+                let next = isScrolled ? (scrollY > threshold - hysteresis) : (scrollY > threshold + hysteresis)
+                if next != isScrolled {
+                    isScrolled = next
+                }
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 0) {
                 if isLoading {
                     VStack(spacing: 16) {
                         ProgressView()
@@ -131,50 +160,51 @@ public struct ArtistDetailView: View {
                     }
                     .padding(.horizontal, windowState.isMiniWidth ? 16 : 24)
                     .padding(.top, 54)
-                    .padding(.bottom, 16)
-                    .ymAmbientCoverGlow(coverUri: info.artist.coverUri, opacity: 0.24)
+                    .padding(.bottom, 28)
 
-                    // Popular Tracks Section
+                    // Popular Tracks Section Header
                     if !info.popularTracks.isEmpty {
-                        VStack(alignment: .leading, spacing: 12) {
-                            HStack(alignment: .center, spacing: 8) {
-                                Text("Популярные треки")
-                                    .font(.system(size: 18, weight: .bold))
-                                    .foregroundStyle(YMTheme.fg)
+                        HStack(alignment: .center, spacing: 8) {
+                            Text("Популярные треки")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(YMTheme.fg)
 
-                                Spacer(minLength: 0)
+                            Spacer(minLength: 0)
 
-                                Button {
-                                    coordinator.navigate(to: .artistTracks(id: info.artist.id, name: info.artist.name))
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        if let total = info.counts?.tracks, total > 0 {
-                                            Text("Все треки (\(total))")
-                                        } else {
-                                            Text("Все треки")
-                                        }
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: 11, weight: .semibold))
+                            Button {
+                                coordinator.navigate(to: .artistTracks(id: info.artist.id, name: info.artist.name))
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if let total = info.counts?.tracks, total > 0 {
+                                        Text("Все треки (\(total))")
+                                    } else {
+                                        Text("Все треки")
                                     }
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(YMTheme.accent)
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 11, weight: .semibold))
                                 }
-                                .buttonStyle(.plain)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(YMTheme.accent)
                             }
-                            .padding(.horizontal, 24)
-
-                            TrackTableView(
-                                tracks: cachedPopularTracks,
-                                onPlayTrack: { track in
-                                    audioEngine.isWaveMode = false
-                                    if let index = info.popularTracks.firstIndex(where: { $0.id == track.id }) {
-                                        audioEngine.assignQueue(info.popularTracks, startingAt: index)
-                                    }
-                                },
-                                showAlbum: true
-                            )
-                            .padding(.horizontal, 14)
+                            .buttonStyle(.plain)
                         }
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 12)
+
+                        NativeTrackTableHeaderRow(
+                            showAlbum: true,
+                            isCompactWidth: windowState.isCompactWidth,
+                            isMiniWidth: windowState.isMiniWidth,
+                            horizontalPadding: NativeTrackRowMetrics.defaultHorizontalPadding
+                        )
+                    }
+                }
+            }
+        } footer: {
+            if let info = briefInfo, !isLoading, errorMessage == nil {
+                VStack(alignment: .leading, spacing: 0) {
+                    if !info.popularTracks.isEmpty {
+                        Color.clear.frame(height: 28)
                     }
 
                     // Direct Albums Section
@@ -185,11 +215,10 @@ public struct ArtistDetailView: View {
                                 .foregroundStyle(YMTheme.fg)
                                 .padding(.horizontal, 24)
 
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 16) {
+                            YMHorizontalCarousel(resetKey: artistId) {
+                                HStack(spacing: 16) {
                                     ForEach(info.albums) { album in
                                         YMAlbumCard(album: album) {
-                                            // Play album
                                             Task {
                                                 if let fullAlbum = try? await networkClient.fetchAlbumWithTracks(albumId: album.id) {
                                                     audioEngine.isWaveMode = false
@@ -205,6 +234,7 @@ public struct ArtistDetailView: View {
                                 .padding(.vertical, 12)
                             }
                         }
+                        .padding(.bottom, 28)
                     }
 
                     // Singles & EPs Section
@@ -215,8 +245,8 @@ public struct ArtistDetailView: View {
                                 .foregroundStyle(YMTheme.fg)
                                 .padding(.horizontal, 24)
 
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 16) {
+                            YMHorizontalCarousel(resetKey: artistId) {
+                                HStack(spacing: 16) {
                                     ForEach(info.alsoAlbums) { album in
                                         YMAlbumCard(album: album) {
                                             Task {
@@ -234,6 +264,7 @@ public struct ArtistDetailView: View {
                                 .padding(.vertical, 12)
                             }
                         }
+                        .padding(.bottom, 28)
                     }
 
                     // Similar Artists Section
@@ -244,8 +275,8 @@ public struct ArtistDetailView: View {
                                 .foregroundStyle(YMTheme.fg)
                                 .padding(.horizontal, 24)
 
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 20) {
+                            YMHorizontalCarousel(resetKey: artistId) {
+                                HStack(spacing: 20) {
                                     ForEach(info.similarArtists) { similar in
                                         YMArtistCard(artist: similar) {
                                             coordinator.navigate(to: .artist(id: similar.id, name: similar.name))
@@ -257,6 +288,7 @@ public struct ArtistDetailView: View {
                                 .padding(.bottom, 8)
                             }
                         }
+                        .padding(.bottom, 28)
                     }
 
                     // Biography / Description Section
@@ -278,22 +310,15 @@ public struct ArtistDetailView: View {
                                 )
                         }
                         .padding(.horizontal, 24)
+                        .padding(.bottom, 28)
                     }
-                }
-            }
-            .padding(.bottom, 24)
-            .background(alignment: .top) {
-                if #unavailable(macOS 15.0) {
-                    YMScrollTopSentinel(
-                        coordinateSpaceName: "artist_detail_scroll",
-                        threshold: 84,
-                        isScrolled: $isScrolled
-                    )
+
+                    Color.clear.frame(height: 16)
                 }
             }
         }
-        .ymTrackScrollOffset(threshold: 84, isScrolled: $isScrolled)
-        .coordinateSpace(name: "artist_detail_scroll")
+        .ignoresSafeArea(.container, edges: .bottom)
+        .ymAmbientCoverGlow(coverUri: briefInfo?.artist.coverUri, opacity: 0.24)
         .overlay(alignment: .top) {
             YMStickyDetailTopBar(
                 backTitle: "Назад",

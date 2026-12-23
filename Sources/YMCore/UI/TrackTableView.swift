@@ -13,8 +13,9 @@ public struct TrackTableView: View {
     public var showAlbum: Bool = true
     public var isSelectionMode: Bool = false
     public var externalSelectedIds: Binding<Set<String>>? = nil
+    public var isInsideList: Bool = false
+    public var listHorizontalPadding: CGFloat = 14
 
-    @UIState private var audioEngine = AudioPlayerEngine.shared
     @UIState private var coordinator = NavigationCoordinator.shared
     @UIState private var windowState = WindowState.shared
     @UIState private var internalSelectedIds: Set<String> = []
@@ -31,7 +32,9 @@ public struct TrackTableView: View {
         showHeader: Bool = true,
         showAlbum: Bool = true,
         isSelectionMode: Bool = false,
-        externalSelectedIds: Binding<Set<String>>? = nil
+        externalSelectedIds: Binding<Set<String>>? = nil,
+        isInsideList: Bool = false,
+        listHorizontalPadding: CGFloat = 14
     ) {
         self.tracks = tracks
         self.onPlayTrack = onPlayTrack
@@ -42,6 +45,8 @@ public struct TrackTableView: View {
         self.showAlbum = showAlbum
         self.isSelectionMode = isSelectionMode
         self.externalSelectedIds = externalSelectedIds
+        self.isInsideList = isInsideList
+        self.listHorizontalPadding = listHorizontalPadding
     }
 
     private var activeSelectedIds: Set<String> {
@@ -57,107 +62,138 @@ public struct TrackTableView: View {
     }
 
     public var body: some View {
-        let currentTrackId = audioEngine.currentTrack?.id
-        let isEnginePlaying = audioEngine.isPlaying
         let isCompactWidth = windowState.isCompactWidth
         let isMiniWidth = windowState.isMiniWidth
 
-        VStack(spacing: 0) {
+        if isInsideList {
             if showHeader && !tracks.isEmpty {
-                headerView(isCompactWidth: isCompactWidth, isMiniWidth: isMiniWidth)
-                Divider()
-                    .overlay(YMTheme.border)
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 4)
+                VStack(spacing: 0) {
+                    headerView(isCompactWidth: isCompactWidth, isMiniWidth: isMiniWidth)
+                    Divider()
+                        .overlay(YMTheme.border)
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 4)
+                }
+                .frame(minHeight: 50, alignment: .bottom)
+                .ymCleanListRow(insets: EdgeInsets(top: 0, leading: listHorizontalPadding, bottom: 0, trailing: listHorizontalPadding))
             }
 
-            LazyVStack(spacing: 2) {
-                ForEach(tracks.indices, id: \.self) { index in
-                    let track = tracks[index]
-                    if track.isSpacer {
-                        Color.clear.frame(height: 16)
-                    } else if track.isPlaceholder {
-                        HStack(spacing: isMiniWidth ? 8 : 12) {
-                            Text("\(index + 1)")
-                                .font(.system(size: 12, weight: .medium).monospacedDigit())
-                                .foregroundStyle(YMTheme.fg40.opacity(0.5))
-                                .frame(width: isMiniWidth ? 30 : 38, alignment: .center)
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(YMTheme.surfaceComponent)
-                                .frame(width: 40, height: 40)
-                            VStack(alignment: .leading, spacing: 4) {
-                                RoundedRectangle(cornerRadius: 4)
-                                    .fill(YMTheme.surfaceComponent)
-                                    .frame(width: 120, height: 12)
-                                RoundedRectangle(cornerRadius: 3)
-                                    .fill(YMTheme.surfaceComponent.opacity(0.6))
-                                    .frame(width: 80, height: 10)
-                            }
-                            .frame(minWidth: isMiniWidth ? 100 : 180, alignment: .leading)
-                            Spacer(minLength: 4)
-                            Color.clear.frame(width: isMiniWidth ? 42 : 50)
-                        }
-                        .padding(.vertical, 5)
-                        .padding(.horizontal, isMiniWidth ? 6 : 10)
-                        .onAppear {
-                            onTrackAppear?(track)
-                            if index >= tracks.count - 6 {
-                                onLoadMore?()
-                            }
-                        }
-                    } else {
-                        let isCurrent = currentTrackId == track.id
-                        let rowHoverId = "\(index)_\(track.id)"
-                        let isSelected = activeSelectedIds.contains(track.id)
-                        ModernTrackRow(
-                            track: track,
+            ForEach(tracks.indices, id: \.self) { index in
+                trackRow(
+                    index: index,
+                    isCompactWidth: isCompactWidth,
+                    isMiniWidth: isMiniWidth
+                )
+                .ymCleanListRow(insets: EdgeInsets(top: 1, leading: listHorizontalPadding, bottom: 1, trailing: listHorizontalPadding))
+            }
+        } else {
+            VStack(spacing: 0) {
+                if showHeader && !tracks.isEmpty {
+                    headerView(isCompactWidth: isCompactWidth, isMiniWidth: isMiniWidth)
+                    Divider()
+                        .overlay(YMTheme.border)
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 4)
+                }
+
+                LazyVStack(spacing: 2) {
+                    ForEach(tracks.indices, id: \.self) { index in
+                        trackRow(
                             index: index,
-                            rowHoverId: rowHoverId,
-                            isCurrentTrack: isCurrent,
-                            isPlaying: isCurrent && isEnginePlaying,
-                            isSelected: isSelected,
-                            isSelectionMode: isSelectionMode,
-                            showAlbum: showAlbum,
                             isCompactWidth: isCompactWidth,
-                            isMiniWidth: isMiniWidth,
-                            themeKey: YMTheme.themeRevisionKey,
-                            onPlay: {
-                                setActiveSelectedIds([track.id])
-                                selectionAnchorId = track.id
-                                onPlayTrack(track)
-                            },
-                            onTapRow: {
-                                handleRowTap(track: track, index: index)
-                            },
-                            onArtistSelect: { artist in
-                                coordinator.navigate(to: .artist(id: artist.id, name: artist.name))
-                            },
-                            onAlbumSelect: { album in
-                                coordinator.navigate(to: .album(id: album.id, title: album.title))
-                            },
-                            onShowLyrics: {
-                                coordinator.showLyrics(for: track)
-                            },
-                            onRemoveFromPlaylist: onRemoveFromPlaylist.map { handler in
-                                { handler(track, index) }
-                            },
-                            contextTracksProvider: {
-                                resolveContextTracks(for: track)
-                            }
+                            isMiniWidth: isMiniWidth
                         )
-                        .equatable()
-                        .onAppear {
-                            onTrackAppear?(track)
-                            TrackAIMetadataStore.shared.prefetch(trackId: track.id)
-                            if index >= tracks.count - 6 {
-                                onLoadMore?()
-                            }
-                        }
-                        .onDisappear {
-                            TrackAIMetadataStore.shared.cancelPrefetch(trackId: track.id)
-                        }
                     }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func trackRow(
+        index: Int,
+        isCompactWidth: Bool,
+        isMiniWidth: Bool
+    ) -> some View {
+        let track = tracks[index]
+        if track.isSpacer {
+            Color.clear.frame(height: 16)
+        } else if track.isPlaceholder {
+            HStack(spacing: isMiniWidth ? 8 : 12) {
+                Text("\(index + 1)")
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundStyle(YMTheme.fg40.opacity(0.5))
+                    .frame(width: isMiniWidth ? 30 : 38, alignment: .center)
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(YMTheme.surfaceComponent)
+                    .frame(width: 40, height: 40)
+                VStack(alignment: .leading, spacing: 4) {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(YMTheme.surfaceComponent)
+                        .frame(width: 120, height: 12)
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(YMTheme.surfaceComponent.opacity(0.6))
+                        .frame(width: 80, height: 10)
+                }
+                .frame(minWidth: isMiniWidth ? 100 : 180, alignment: .leading)
+                Spacer(minLength: 4)
+                Color.clear.frame(width: isMiniWidth ? 42 : 50)
+            }
+            .padding(.horizontal, isMiniWidth ? 6 : 10)
+            .frame(height: 50)
+            .onAppear {
+                onTrackAppear?(track)
+                if index >= tracks.count - 6 {
+                    onLoadMore?()
+                }
+            }
+        } else {
+            let rowHoverId = "\(index)_\(track.id)"
+            let isSelected = activeSelectedIds.contains(track.id)
+            ModernTrackRow(
+                track: track,
+                index: index,
+                rowHoverId: rowHoverId,
+                isSelected: isSelected,
+                isSelectionMode: isSelectionMode,
+                showAlbum: showAlbum,
+                isCompactWidth: isCompactWidth,
+                isMiniWidth: isMiniWidth,
+                themeKey: YMTheme.themeRevisionKey,
+                onPlay: {
+                    setActiveSelectedIds([track.id])
+                    selectionAnchorId = track.id
+                    onPlayTrack(track)
+                },
+                onTapRow: {
+                    handleRowTap(track: track, index: index)
+                },
+                onArtistSelect: { artist in
+                    coordinator.navigate(to: .artist(id: artist.id, name: artist.name))
+                },
+                onAlbumSelect: { album in
+                    coordinator.navigate(to: .album(id: album.id, title: album.title))
+                },
+                onShowLyrics: {
+                    coordinator.showLyrics(for: track)
+                },
+                onRemoveFromPlaylist: onRemoveFromPlaylist.map { handler in
+                    { handler(track, index) }
+                },
+                contextTracksProvider: {
+                    resolveContextTracks(for: track)
+                }
+            )
+            .equatable()
+            .onAppear {
+                onTrackAppear?(track)
+                TrackAIMetadataStore.shared.prefetch(trackId: track.id)
+                if index >= tracks.count - 6 {
+                    onLoadMore?()
+                }
+            }
+            .onDisappear {
+                TrackAIMetadataStore.shared.cancelPrefetch(trackId: track.id)
             }
         }
     }
@@ -282,13 +318,54 @@ extension TrackPlayingCoverOverlay: @preconcurrency Equatable {
     }
 }
 
+private struct TrackRowIndexView: View {
+    let trackId: String
+    let index: Int
+    let isSelectionMode: Bool
+    let isSelected: Bool
+    let isMiniWidth: Bool
+
+    var body: some View {
+        Group {
+            if isSelectionMode {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(isSelected ? YMTheme.accent : YMTheme.fg40)
+            } else {
+                let isCurrentTrack = AudioPlayerEngine.shared.currentTrack?.id == trackId
+                Text("\(index + 1)")
+                    .font(.system(size: 12, weight: isCurrentTrack ? .bold : .medium).monospacedDigit())
+                    .foregroundStyle(isCurrentTrack ? YMTheme.accent : YMTheme.fg40)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+        }
+        .frame(width: isMiniWidth ? 30 : 38, alignment: .center)
+    }
+}
+
+private struct TrackRowTitleView: View {
+    let title: String
+    let trackId: String
+
+    var body: some View {
+        let isCurrentTrack = AudioPlayerEngine.shared.currentTrack?.id == trackId
+        YMTrackTitleWithOfflineBadge(
+            title: title,
+            trackId: trackId,
+            isCurrentTrack: isCurrentTrack
+        )
+    }
+}
+
 private struct TrackRowBackgroundOverlay: View {
+    let trackId: String
     let rowHoverId: String
     let isSelected: Bool
-    let isCurrentTrack: Bool
 
     var body: some View {
         let isHovered = TrackHoverManager.shared.state(for: rowHoverId).isHovered
+        let isCurrentTrack = AudioPlayerEngine.shared.currentTrack?.id == trackId
         ZStack(alignment: .leading) {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(
@@ -310,14 +387,21 @@ private struct TrackRowBackgroundOverlay: View {
 private struct TrackRowCoverView: View {
     let track: YMTrack
     let rowHoverId: String
-    let isCurrentTrack: Bool
-    let isPlaying: Bool
-    let onPlayAction: () -> Void
+    let onPlay: () -> Void
 
     var body: some View {
         let isHovered = TrackHoverManager.shared.state(for: rowHoverId).isHovered
+        let audioEngine = AudioPlayerEngine.shared
+        let isCurrentTrack = audioEngine.currentTrack?.id == track.id
+        // Short-circuit so non-current rows never subscribe to `audioEngine.isPlaying`
+        let isPlaying = isCurrentTrack && audioEngine.isPlaying
         Button {
-            onPlayAction()
+            defocusActiveTextFieldIfNeeded()
+            if isCurrentTrack {
+                AudioPlayerEngine.shared.togglePlayPause()
+            } else {
+                onPlay()
+            }
         } label: {
             ZStack {
                 CachedCoverImage(
@@ -360,8 +444,6 @@ private struct ModernTrackRow: View {
     let track: YMTrack
     let index: Int
     let rowHoverId: String
-    let isCurrentTrack: Bool
-    let isPlaying: Bool
     let isSelected: Bool
     let isSelectionMode: Bool
     let showAlbum: Bool
@@ -378,48 +460,29 @@ private struct ModernTrackRow: View {
 
     private let hoverManager = TrackHoverManager.shared
 
-    private func triggerPlaybackAction() {
-        defocusActiveTextFieldIfNeeded()
-        if isCurrentTrack {
-            AudioPlayerEngine.shared.togglePlayPause()
-        } else {
-            onPlay()
-        }
-    }
-
     var body: some View {
         HStack(spacing: isMiniWidth ? 8 : 12) {
-            // Track Number or Multi-Select Checkbox (fixed width to prevent layout jitter)
-            Group {
-                if isSelectionMode {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(isSelected ? YMTheme.accent : YMTheme.fg40)
-                } else {
-                    Text("\(index + 1)")
-                        .font(.system(size: 12, weight: isCurrentTrack ? .bold : .medium).monospacedDigit())
-                        .foregroundStyle(isCurrentTrack ? YMTheme.accent : YMTheme.fg40)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-            }
-            .frame(width: isMiniWidth ? 30 : 38, alignment: .center)
+            // Track Number or Multi-Select Checkbox (isolated playback leaf, fixed width)
+            TrackRowIndexView(
+                trackId: track.id,
+                index: index,
+                isSelectionMode: isSelectionMode,
+                isSelected: isSelected,
+                isMiniWidth: isMiniWidth
+            )
 
-            // Cover thumbnail with isolated hover/play overlay
+            // Cover thumbnail with isolated hover/play/playback overlay
             TrackRowCoverView(
                 track: track,
                 rowHoverId: rowHoverId,
-                isCurrentTrack: isCurrentTrack,
-                isPlaying: isPlaying,
-                onPlayAction: triggerPlaybackAction
+                onPlay: onPlay
             )
 
             // Title & Artists
             VStack(alignment: .leading, spacing: 2) {
-                YMTrackTitleWithOfflineBadge(
+                TrackRowTitleView(
                     title: track.displayTitle,
-                    trackId: track.id,
-                    isCurrentTrack: isCurrentTrack
+                    trackId: track.id
                 )
 
                 if !track.artists.isEmpty {
@@ -481,14 +544,14 @@ private struct ModernTrackRow: View {
                 .foregroundStyle(YMTheme.fg40)
                 .frame(width: isMiniWidth ? 42 : 50, alignment: .trailing)
         }
-        .padding(.vertical, 5)
         .padding(.horizontal, isMiniWidth ? 6 : 10)
+        .frame(height: 50)
         .background(
             ZStack(alignment: .leading) {
                 TrackRowBackgroundOverlay(
+                    trackId: track.id,
                     rowHoverId: rowHoverId,
-                    isSelected: isSelected,
-                    isCurrentTrack: isCurrentTrack
+                    isSelected: isSelected
                 )
                 TrackHoverAnchor(trackId: rowHoverId)
             }
@@ -610,8 +673,6 @@ extension ModernTrackRow: @preconcurrency Equatable {
         lhs.track.displayTitle == rhs.track.displayTitle &&
         lhs.index == rhs.index &&
         lhs.rowHoverId == rhs.rowHoverId &&
-        lhs.isCurrentTrack == rhs.isCurrentTrack &&
-        lhs.isPlaying == rhs.isPlaying &&
         lhs.isSelected == rhs.isSelected &&
         lhs.isSelectionMode == rhs.isSelectionMode &&
         lhs.showAlbum == rhs.showAlbum &&

@@ -111,64 +111,106 @@ public struct SearchView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if !hasAnyResults {
                 // Empty state or Quick Genres explore
-                ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 20) {
-                        if hasSearched {
-                            VStack(spacing: 12) {
-                                Image(systemName: "questionmark.folder")
-                                    .font(.system(size: 44))
-                                    .foregroundStyle(YMTheme.fg40)
-                                Text("Ничего не найдено")
-                                    .font(.headline)
-                                    .foregroundStyle(YMTheme.fg)
-                                Text("Попробуйте изменить поисковый запрос или проверить орфографию")
-                                    .font(.subheadline)
-                                    .foregroundStyle(YMTheme.fg60)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 40)
-                        } else {
-                            Text("Популярные жанры и темы")
-                                .font(.system(size: 16, weight: .bold))
+                List {
+                    if hasSearched {
+                        VStack(spacing: 12) {
+                            Image(systemName: "questionmark.folder")
+                                .font(.system(size: 44))
+                                .foregroundStyle(YMTheme.fg40)
+                            Text("Ничего не найдено")
+                                .font(.headline)
                                 .foregroundStyle(YMTheme.fg)
-                                .padding(.horizontal, 24)
+                            Text("Попробуйте изменить поисковый запрос или проверить орфографию")
+                                .font(.subheadline)
+                                .foregroundStyle(YMTheme.fg60)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 60)
+                        .ymCleanListRow()
+                    } else {
+                        Text("Популярные жанры и темы")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(YMTheme.fg)
+                            .padding(.horizontal, 24)
+                            .padding(.top, 20)
+                            .ymCleanListRow(insets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 0))
 
-                            // Quick Genre Grid
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 120, maximum: 160), spacing: 12)], spacing: 12) {
-                                ForEach(quickGenres, id: \.self) { genre in
-                                    Button {
-                                        searchText = genre
-                                        performSearch()
-                                    } label: {
-                                        HStack {
-                                            Text(genre)
-                                                .font(.system(size: 13, weight: .semibold))
-                                                .foregroundStyle(YMTheme.fg)
-                                            Spacer()
-                                            Image(systemName: "chevron.right")
-                                                .font(.system(size: 10))
-                                                .foregroundStyle(YMTheme.fg40)
-                                        }
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 12)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .fill(YMTheme.surface)
-                                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(YMTheme.border, lineWidth: 1))
-                                        )
-                                        .ymCardHover(cornerRadius: 10, scale: 1.03)
+                        // Quick Genre Grid
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 120, maximum: 160), spacing: 12)], spacing: 12) {
+                            ForEach(quickGenres, id: \.self) { genre in
+                                Button {
+                                    searchText = genre
+                                    performSearch()
+                                } label: {
+                                    HStack {
+                                        Text(genre)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(YMTheme.fg)
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(YMTheme.fg40)
                                     }
-                                    .buttonStyle(.plain)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 12)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(YMTheme.surface)
+                                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(YMTheme.border, lineWidth: 1))
+                                    )
+                                    .ymCardHover(cornerRadius: 10, scale: 1.03)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 24)
+                        .ymCleanListRow()
+                    }
+                }
+                .ymCleanListStyle()
+            } else {
+                let bottomInset = NativeTrackRowMetrics.bottomInset(
+                    isAbovePlayerLyricsVisible: coordinator.isLyricsPresented && coordinator.lyricsPosition == .abovePlayer
+                )
+
+                NativeTrackTableView(
+                    tracks: searchResults,
+                    showAlbum: true,
+                    isCompactWidth: windowState.isCompactWidth,
+                    isMiniWidth: windowState.isMiniWidth,
+                    themeKey: YMTheme.themeRevisionKey,
+                    horizontalPadding: 16,
+                    topScrollerInset: 0,
+                    bottomInset: bottomInset,
+                    isLoadingMore: isLoadingMore,
+                    onPlayTrack: { track in
+                        isSearchFieldFocused = false
+                        resignSearchFieldResponderIfNeeded()
+                        audioEngine.isWaveMode = false
+                        if let idx = searchResults.firstIndex(where: { $0.id == track.id }) {
+                            audioEngine.setQueue(searchResults, startingAt: idx)
+                            let capturedQuery = activeSearchQuery
+                            if !capturedQuery.isEmpty && canLoadMore {
+                                var nextPage = currentPage + 1
+                                let client = networkClient
+                                audioEngine.attachQueueContinuation { existingIds in
+                                    guard let pageTracks = try? await client.searchTracks(query: capturedQuery, page: nextPage),
+                                          !pageTracks.isEmpty else {
+                                        return []
+                                    }
+                                    nextPage += 1
+                                    return pageTracks.filter { !existingIds.contains($0.id) }
                                 }
                             }
-                            .padding(.horizontal, 24)
+                        }
+                    },
+                    onLoadMore: {
+                        Task {
+                            await loadMoreSearchResults()
                         }
                     }
-                    .padding(.top, 20)
-                }
-            } else {
-                ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 20) {
+                ) {
+                    VStack(alignment: .leading, spacing: 0) {
                         // Artists Carousel if any match
                         if !searchArtists.isEmpty {
                             VStack(alignment: .leading, spacing: 2) {
@@ -177,8 +219,8 @@ public struct SearchView: View {
                                     .foregroundStyle(YMTheme.fg)
                                     .padding(.horizontal, 24)
 
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    LazyHStack(spacing: 16) {
+                                YMHorizontalCarousel(resetKey: activeSearchQuery) {
+                                    HStack(spacing: 16) {
                                         ForEach(searchArtists) { artist in
                                             YMArtistCard(artist: artist) {
                                                 coordinator.navigate(to: .artist(id: artist.id, name: artist.name))
@@ -190,6 +232,8 @@ public struct SearchView: View {
                                     .padding(.bottom, 8)
                                 }
                             }
+                            .padding(.top, 14)
+                            .padding(.bottom, 20)
                         }
 
                         // Albums Carousel if any match
@@ -200,8 +244,8 @@ public struct SearchView: View {
                                     .foregroundStyle(YMTheme.fg)
                                     .padding(.horizontal, 24)
 
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    LazyHStack(spacing: 16) {
+                                YMHorizontalCarousel(resetKey: activeSearchQuery) {
+                                    HStack(spacing: 16) {
                                         ForEach(searchAlbums) { album in
                                             YMAlbumCard(
                                                 album: album,
@@ -231,61 +275,29 @@ public struct SearchView: View {
                                     .padding(.vertical, 12)
                                 }
                             }
+                            .padding(.top, searchArtists.isEmpty ? 14 : 0)
+                            .padding(.bottom, 20)
                         }
 
-                        // Tracks Section
+                        // Tracks Section Header
                         if !searchResults.isEmpty {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("Треки")
-                                    .font(.system(size: 16, weight: .bold))
-                                    .foregroundStyle(YMTheme.fg)
-                                    .padding(.horizontal, 24)
+                            Text("Треки")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle(YMTheme.fg)
+                                .padding(.horizontal, 24)
+                                .padding(.top, (searchArtists.isEmpty && searchAlbums.isEmpty) ? 14 : 0)
+                                .padding(.bottom, 10)
 
-                                TrackTableView(
-                                    tracks: searchResults,
-                                    onPlayTrack: { track in
-                                        audioEngine.isWaveMode = false
-                                        if let idx = searchResults.firstIndex(where: { $0.id == track.id }) {
-                                            audioEngine.setQueue(searchResults, startingAt: idx)
-                                            let capturedQuery = activeSearchQuery
-                                            if !capturedQuery.isEmpty && canLoadMore {
-                                                var nextPage = currentPage + 1
-                                                let client = networkClient
-                                                audioEngine.attachQueueContinuation { existingIds in
-                                                    guard let pageTracks = try? await client.searchTracks(query: capturedQuery, page: nextPage),
-                                                          !pageTracks.isEmpty else {
-                                                        return []
-                                                    }
-                                                    nextPage += 1
-                                                    return pageTracks.filter { !existingIds.contains($0.id) }
-                                                }
-                                            }
-                                        }
-                                    },
-                                    onLoadMore: {
-                                        Task {
-                                            await loadMoreSearchResults()
-                                        }
-                                    }
-                                )
-                                .padding(.horizontal, 16)
-
-                                if isLoadingMore {
-                                    HStack {
-                                        Spacer()
-                                        ProgressView()
-                                            .scaleEffect(0.8)
-                                        Spacer()
-                                    }
-                                    .padding(.vertical, 8)
-                                }
-                            }
+                            NativeTrackTableHeaderRow(
+                                showAlbum: true,
+                                isCompactWidth: windowState.isCompactWidth,
+                                isMiniWidth: windowState.isMiniWidth,
+                                horizontalPadding: 16
+                            )
                         }
                     }
-                    .padding(.top, 14)
-                    .padding(.bottom, 60)
                 }
-                .ymTrackHoverScroll()
+                .ignoresSafeArea(.container, edges: .bottom)
             }
         }
         .ymScreenBackground()

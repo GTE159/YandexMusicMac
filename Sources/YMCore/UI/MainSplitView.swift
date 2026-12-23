@@ -273,9 +273,7 @@ public struct MainSplitView: View {
         let isSelected = selectedSection == section
 
         Button {
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
-                coordinator.selectSection(section)
-            }
+            coordinator.selectSection(section)
         } label: {
             HStack(spacing: 9) {
                 Image(systemName: section.iconName)
@@ -362,6 +360,7 @@ public struct MainSplitView: View {
                                 SettingsView()
                             }
                         }
+                        .id(selectedSection)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .allowsHitTesting(coordinator.path.isEmpty)
                         .accessibilityHidden(!coordinator.path.isEmpty)

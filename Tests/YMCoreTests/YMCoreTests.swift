@@ -1,6 +1,7 @@
 import Testing
 import Foundation
 import AppKit
+import SwiftUI
 import MediaPlayer
 @testable import YMCore
 
@@ -2323,12 +2324,50 @@ func testTrackHoverManagerClipViewObservation() {
     hoverManager.handleRowHover(trackId: "track-geo", isInside: true)
     #expect(hoverManager.state(for: "track-geo").isHovered == false)
 
-    // Posting boundsDidChange on observed clipView activates scroll suppression
+    // Posting boundsDidChange with unchanged origin must NOT spuriously suppress hover
+    NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: clipView)
+    #expect(hoverManager.isScrollSuppressed == false)
+
+    // Real origin change on observed clipView activates scroll suppression
+    scrollView.contentView.setBoundsOrigin(NSPoint(x: 0, y: 120))
     NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: clipView)
     #expect(hoverManager.isScrollSuppressed == true)
 
     hoverManager.cleanup()
     #expect(hoverManager.isScrollSuppressed == false)
+}
+
+@Test("TrackHoverManager snaps scroll debounce on live scroll end and clears active unregistered anchor")
+@MainActor
+func testTrackHoverManagerLiveScrollEndAndActiveAnchorCleanup() async {
+    let hoverManager = TrackHoverManager()
+    defer { hoverManager.cleanup() }
+
+    let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 600))
+    let anchor = TrackHoverAnchorNSView(frame: NSRect(x: 0, y: 0, width: 400, height: 50))
+    scrollView.documentView = anchor
+    hoverManager.registerAnchor(anchor, for: "track-live")
+    hoverManager.observeScrollClipView(scrollView.contentView)
+
+    NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scrollView)
+    #expect(hoverManager.isScrollSuppressed == true)
+
+    NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scrollView)
+    try? await Task.sleep(nanoseconds: 75_000_000)
+    #expect(hoverManager.isScrollSuppressed == false)
+
+    // Grace window keeps freshly read row state alive during >200 sweep before onAppear/makeNSView
+    let freshState = hoverManager.state(for: "pending-row")
+    for i in 0..<210 {
+        let _ = hoverManager.state(for: "bulk-\(i)")
+    }
+    #expect(hoverManager.state(for: "pending-row") === freshState)
+
+    // Verify unregistering an active anchor clears hover state cleanly
+    hoverManager.setHovered("track-live")
+    #expect(hoverManager.state(for: "track-live").isHovered == true)
+    hoverManager.unregisterAnchor(anchor, for: "track-live")
+    #expect(hoverManager.currentHoveredTrackId == nil)
 }
 
 @Test("TrackHoverManager scroll phase lifecycle and suppression")
@@ -2347,6 +2386,64 @@ func testTrackHoverManagerScrollPhaseSuppression() async {
     #expect(hoverManager.isScrollSuppressed == false)
 
     hoverManager.cleanup()
+}
+
+@Test("TrackHoverManager skips NSClipView observation once native scroll phase monitoring is active")
+@MainActor
+func testTrackHoverManagerSkipsClipViewAfterNativeScrollPhase() {
+    let hoverManager = TrackHoverManager.shared
+    hoverManager.cleanup()
+
+    hoverManager.setScrollPhaseActive(true)
+    hoverManager.setScrollPhaseActive(false)
+
+    let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 600))
+    let clipView = scrollView.contentView
+    clipView.postsBoundsChangedNotifications = false
+    hoverManager.observeScrollClipView(clipView)
+    #expect(clipView.postsBoundsChangedNotifications == false)
+
+    let anchorView = TrackHoverAnchorNSView(frame: NSRect(x: 0, y: 0, width: 400, height: 48))
+    anchorView.updateTrackingAreas()
+    #expect(anchorView.trackingAreas.count == 1)
+
+    hoverManager.cleanup()
+}
+
+@Test("ymFindSiblingClipView skips zero-bounds observers, hidden scroll views, and documentView == nil shells")
+@MainActor
+func testYmFindSiblingClipViewSkipsDyingAndZeroBounds() {
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+        styleMask: [.titled],
+        backing: .buffered,
+        defer: false
+    )
+    let root = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+    window.contentView = root
+
+    let dyingScrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+    dyingScrollView.documentView = nil
+    root.addSubview(dyingScrollView)
+
+    let hiddenScrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+    hiddenScrollView.documentView = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 1200))
+    hiddenScrollView.isHidden = true
+    root.addSubview(hiddenScrollView)
+
+    let liveScrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+    liveScrollView.documentView = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 1200))
+    root.addSubview(liveScrollView)
+
+    // Zero-bounds observer must wait for layout instead of latching onto an arbitrary sibling
+    let zeroObserver = NSView(frame: .zero)
+    root.addSubview(zeroObserver)
+    #expect(ymFindSiblingClipView(from: zeroObserver) == nil)
+
+    // Once laid out, observer must ignore dying (documentView == nil) and hidden scroll views
+    let observer = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+    root.addSubview(observer)
+    #expect(ymFindSiblingClipView(from: observer) === liveScrollView.contentView)
 }
 
 @Test("YMTouchBarController configures AppKit touchBar, attaches to NSWindow, and builds layout without volume popover")
@@ -2427,6 +2524,34 @@ func testYMTouchBarControllerConfiguration() {
     for identifier in customIDs {
         let item = controller.touchBar(bar, makeItemForIdentifier: identifier)
         #expect(item != nil, "Touch Bar item for \(identifier.rawValue) should be instantiated")
+
+        if let view = item?.view {
+            var viewsToCheck: [NSView] = [view]
+            var recognizers: [NSGestureRecognizer] = []
+            while let current = viewsToCheck.popLast() {
+                if !current.gestureRecognizers.isEmpty {
+                    #expect(
+                        current.allowedTouchTypes.contains(.direct),
+                        "Interactive view for \(identifier.rawValue) must allow .direct touches"
+                    )
+                    recognizers.append(contentsOf: current.gestureRecognizers)
+                }
+                viewsToCheck.append(contentsOf: current.subviews)
+            }
+            #expect(!recognizers.isEmpty, "Touch Bar item \(identifier.rawValue) must have gesture recognizers")
+            for recognizer in recognizers {
+                #expect(
+                    recognizer.allowedTouchTypes.contains(.direct),
+                    "Gesture recognizer on \(identifier.rawValue) must allow .direct touches"
+                )
+                if let click = recognizer as? NSClickGestureRecognizer {
+                    #expect(click.numberOfTouchesRequired == 1)
+                }
+                if let pan = recognizer as? NSPanGestureRecognizer {
+                    #expect(pan.numberOfTouchesRequired == 1)
+                }
+            }
+        }
     }
 
     let removedVolumeItem = controller.touchBar(
@@ -2458,6 +2583,523 @@ func testAudioPlayerEngineReplaceQueuePreservingCurrentTrack() {
     #expect(engine.progressTracker.currentTime == 42.5)
     #expect(engine.queueVersion == versionBefore &+ 1)
     engine.stopAndClear()
+}
+
+@Test("NativeTrackListDiff classifies no-op, hydration, append, incremental, and full reload plans")
+func testNativeTrackListDiffPlans() {
+    let t1 = YMTrack(id: "1", title: "Alpha", durationMs: 180_000)
+    let t2 = YMTrack(id: "2", title: "Beta", durationMs: 200_000)
+    let t3 = YMTrack(id: "3", title: "Gamma", durationMs: 220_000)
+    let t4 = YMTrack(id: "4", title: "Delta", durationMs: 240_000)
+    let base = [t1, t2, t3]
+
+    // Fast path: identical COW storage
+    #expect(NativeTrackListDiff.compute(old: base, new: base) == .none)
+
+    // In-place hydration (placeholder -> real track)
+    let placeholderTracks = [t1, YMTrack.placeholder(id: "2"), t3]
+    #expect(NativeTrackListDiff.compute(old: placeholderTracks, new: base) == .updateIndices(IndexSet(integer: 1)))
+
+    // Pure append (pagination)
+    let appended = [t1, t2, t3, t4]
+    #expect(NativeTrackListDiff.compute(old: base, new: appended) == .append(startIndex: 3, updatedIndices: IndexSet()))
+
+    // Single removal (unlike)
+    let removed = [t1, t3]
+    #expect(
+        NativeTrackListDiff.compute(old: base, new: removed) ==
+        .incremental(removals: IndexSet(integer: 1), insertions: IndexSet(), updatedIndices: IndexSet())
+    )
+
+    // Single insertion at top (new like)
+    let inserted = [t4, t1, t2, t3]
+    #expect(
+        NativeTrackListDiff.compute(old: base, new: inserted) ==
+        .incremental(removals: IndexSet(), insertions: IndexSet(integer: 0), updatedIndices: IndexSet())
+    )
+
+    // Duplicate IDs fall back safely to full reload
+    let dupOld = [t1, t1]
+    let dupNew = [t1, t2]
+    #expect(NativeTrackListDiff.compute(old: dupOld, new: dupNew) == .fullReload)
+
+    // Empty <-> non-empty uses full reload
+    #expect(NativeTrackListDiff.compute(old: [], new: base) == .fullReload)
+    #expect(NativeTrackListDiff.compute(old: base, new: []) == .fullReload)
+}
+
+@Test("NativeTrackSelectionLogic handles single, double, command, shift, and selection-mode clicks")
+func testNativeTrackSelectionLogic() {
+    let tracks = [
+        YMTrack(id: "1", title: "One"),
+        YMTrack.bottomSpacer(id: "spacer"),
+        YMTrack(id: "2", title: "Two"),
+        YMTrack(id: "3", title: "Three")
+    ]
+    var logic = NativeTrackSelectionLogic()
+
+    // Single click selects row 0
+    let r1 = logic.handleRowClick(
+        tracks: tracks, index: 0, currentSelectedIds: [],
+        isSelectionMode: false, isCommandPressed: false, isShiftPressed: false,
+        clickCount: 1, timestamp: 1.0, doubleClickInterval: 0.5
+    )
+    #expect(r1 == NativeTrackClickResult(selectedIds: ["1"], shouldPlayTrack: false))
+
+    // Second click within double-click interval triggers playback
+    let r2 = logic.handleRowClick(
+        tracks: tracks, index: 0, currentSelectedIds: r1.selectedIds,
+        isSelectionMode: false, isCommandPressed: false, isShiftPressed: false,
+        clickCount: 1, timestamp: 1.2, doubleClickInterval: 0.5
+    )
+    #expect(r2 == NativeTrackClickResult(selectedIds: ["1"], shouldPlayTrack: true))
+
+    // Shift-click to row 3 selects range skipping spacer
+    let r3 = logic.handleRowClick(
+        tracks: tracks, index: 3, currentSelectedIds: r2.selectedIds,
+        isSelectionMode: false, isCommandPressed: false, isShiftPressed: true,
+        clickCount: 1, timestamp: 2.0, doubleClickInterval: 0.5
+    )
+    #expect(r3 == NativeTrackClickResult(selectedIds: ["1", "2", "3"], shouldPlayTrack: false))
+
+    // Command-click toggles item off
+    let r4 = logic.handleRowClick(
+        tracks: tracks, index: 2, currentSelectedIds: r3.selectedIds,
+        isSelectionMode: false, isCommandPressed: true, isShiftPressed: false,
+        clickCount: 1, timestamp: 3.0, doubleClickInterval: 0.5
+    )
+    #expect(r4 == NativeTrackClickResult(selectedIds: ["1", "3"], shouldPlayTrack: false))
+
+    // Selection mode toggles item without Command modifier
+    let r5 = logic.handleRowClick(
+        tracks: tracks, index: 2, currentSelectedIds: r4.selectedIds,
+        isSelectionMode: true, isCommandPressed: false, isShiftPressed: false,
+        clickCount: 1, timestamp: 4.0, doubleClickInterval: 0.5
+    )
+    #expect(r5 == NativeTrackClickResult(selectedIds: ["1", "2", "3"], shouldPlayTrack: false))
+}
+
+@Test("NativeTrackRowPalette resolves all 5 themes cleanly including AI badge colors")
+@MainActor
+func testNativeTrackRowPaletteAllThemes() {
+    for theme in YMAppTheme.allCases {
+        let palette = NativeTrackRowPalette(from: YMTheme.palette(for: theme))
+        #expect(!palette.id.isEmpty)
+        let fullColors = palette.aiBadgeColors(for: .full(detail: "Полностью ИИ"))
+        let partialColors = palette.aiBadgeColors(for: .partial(detail: "Частично ИИ"))
+        let possibleColors = palette.aiBadgeColors(for: .possible(detail: "Возможно ИИ"))
+        #expect(fullColors.foreground.alphaComponent > 0.9)
+        #expect(partialColors.foreground.alphaComponent > 0.9)
+        #expect(possibleColors.foreground.alphaComponent > 0.9)
+    }
+    #expect(NativeTrackRowMetrics.bottomInset(isAbovePlayerLyricsVisible: false) == 76)
+    #expect(NativeTrackRowMetrics.bottomInset(isAbovePlayerLyricsVisible: true) == 150)
+}
+
+@Test("NativeTrackRowCellView and NativeTracksNSTableView stay pure AppKit with zero NSHostingView and single tracking area")
+@MainActor
+func testNativeTrackRowCellViewPureAppKitAndReuse() {
+    let artist = YMArtist(id: "a1", name: "Artist One")
+    let album = YMAlbum(id: "alb1", title: "Album One")
+    let track = YMTrack(
+        id: "t1",
+        title: "Track One",
+        durationMs: 215_000,
+        artists: [artist],
+        albums: [album],
+        coverUri: nil
+    )
+
+    let cell = NativeTrackRowCellView(frame: NSRect(x: 0, y: 0, width: 820, height: NativeTrackRowMetrics.totalRowHeight))
+    let palette = NativeTrackRowPalette(from: .graphite)
+    cell.configure(
+        track: track,
+        rowIndex: 0,
+        palette: palette,
+        horizontalPadding: 14,
+        showAlbum: true,
+        isCompactWidth: false,
+        isMiniWidth: false,
+        isSelected: false,
+        isSelectionMode: false,
+        isCurrentTrack: true,
+        isPlaying: true,
+        isLiked: true,
+        offlinePhase: .downloading(progress: 0.45),
+        isShowingAIBadges: true,
+        aiStatus: .full(detail: "Создано с ИИ"),
+        hoverTarget: .none,
+        isHostVisible: true
+    )
+
+    // Verify ZERO NSHostingView descendants exist inside NativeTrackRowCellView
+    var stack: [NSView] = [cell]
+    var hostingCount = 0
+    while let current = stack.popLast() {
+        let typeName = String(describing: type(of: current))
+        if typeName.contains("NSHostingView") {
+            hostingCount += 1
+        }
+        stack.append(contentsOf: current.subviews)
+    }
+    #expect(hostingCount == 0)
+
+    // Targeted updates and theme switch work cleanly without losing bound track
+    cell.updateHoverTarget(.cover)
+    cell.updateLikeState(isLiked: false)
+    cell.updateOfflinePhase(.downloaded)
+    cell.updateAIStatus(isShowing: true, status: .partial(detail: "Частично ИИ"))
+    cell.applyTheme(NativeTrackRowPalette(from: .latte))
+    #expect(cell.boundTrack?.id == "t1")
+
+    // Verify sub-region hit testing on cover (x = 14 + 10 + 44 + 12 = 80..120, y = 26)
+    #expect(cell.hitTestSubTarget(at: CGPoint(x: 100, y: 26)) == .cover)
+
+    // Reuse resets state cleanly
+    cell.prepareForReuse()
+    #expect(cell.boundTrack == nil)
+    #expect(cell.boundRowIndex == -1)
+
+    // Verify single NSTrackingArea on NativeTracksNSTableView
+    let tableView = NativeTracksNSTableView(frame: NSRect(x: 0, y: 0, width: 820, height: 600))
+    tableView.updateTrackingAreas()
+    tableView.updateTrackingAreas()
+    #expect(tableView.trackingAreas.count == 1)
+    #expect(NativeTracksNSTableView.isCompatibleWithResponsiveScrolling == true)
+    #expect(NativeTableFlippedDocumentView.isCompatibleWithResponsiveScrolling == true)
+}
+
+@Test("NativeTrackRowCellView measures full text cell bounds without early truncation")
+@MainActor
+func testNativeTrackRowCellViewFullTextWidth() {
+    let track = YMTrack(
+        id: "t-width",
+        title: "Nightmares",
+        durationMs: 199_000,
+        artists: [YMArtist(id: "a1", name: "Two Feet"), YMArtist(id: "a2", name: "Thrice")],
+        albums: [YMAlbum(id: "alb1", title: "Max Maco Is Dead Right?")],
+        coverUri: nil
+    )
+    let cell = NativeTrackRowCellView(frame: NSRect(x: 0, y: 0, width: 900, height: NativeTrackRowMetrics.totalRowHeight))
+    cell.configure(
+        track: track,
+        rowIndex: 1523,
+        palette: NativeTrackRowPalette(from: .graphite),
+        horizontalPadding: 14,
+        showAlbum: true,
+        isCompactWidth: false,
+        isMiniWidth: false,
+        isSelected: false,
+        isSelectionMode: false,
+        isCurrentTrack: false,
+        isPlaying: false,
+        isLiked: true,
+        offlinePhase: .notDownloaded,
+        isShowingAIBadges: false,
+        aiStatus: .unknown,
+        hoverTarget: .none,
+        isHostVisible: true
+    )
+
+    let labels = cell.subviews.compactMap { $0 as? NSTextField }
+    let titleField = labels.first { $0.stringValue == "Nightmares" }
+    let artistField = labels.first { $0.stringValue == "Two Feet" }
+    let bulletField = labels.first { $0.stringValue == "•" }
+    let indexField = labels.first { $0.stringValue == "1524" }
+
+    #expect(titleField != nil)
+    #expect(artistField != nil)
+    #expect(bulletField != nil)
+    #expect(indexField != nil)
+
+    if let titleField {
+        let required = ceil(titleField.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: 10_000, height: 100)).width)
+        #expect(titleField.frame.width >= required)
+        #expect(titleField.frame.width > titleField.intrinsicContentSize.width)
+    }
+    if let artistField {
+        let required = ceil(artistField.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: 10_000, height: 100)).width)
+        #expect(artistField.frame.width >= required)
+    }
+    if let bulletField {
+        let required = ceil(bulletField.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: 10_000, height: 100)).width)
+        #expect(bulletField.frame.width >= required)
+    }
+
+    // Switching to playing bold font must also re-layout title width and keep 4-digit index untruncated
+    cell.updatePlaybackState(isCurrentTrack: true, isPlaying: true)
+    if let titleField {
+        let boldRequired = ceil(titleField.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: 10_000, height: 100)).width)
+        #expect(titleField.frame.width >= boldRequired)
+    }
+    if let indexField {
+        let boldIndexRequired = ceil(indexField.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: 10_000, height: 100)).width)
+        #expect(indexField.frame.width >= boldIndexRequired)
+    }
+
+    // Hovering heart must not shift its frame or layer position/anchorPoint
+    if let heartView = cell.subviews.compactMap({ $0 as? NSImageView }).last {
+        let beforeFrame = heartView.frame
+        let beforePos = heartView.layer?.position
+        let beforeAnchor = heartView.layer?.anchorPoint
+        cell.updateHoverTarget(.heart)
+        #expect(heartView.frame == beforeFrame)
+        #expect(heartView.layer?.position == beforePos)
+        #expect(heartView.layer?.anchorPoint == beforeAnchor)
+    }
+}
+
+@Test("NativeTrackTableView scrollerInsets never double-inset bottom player bar clearance")
+@MainActor
+func testNativeTrackTableScrollerInsets() {
+    let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+    scrollView.scrollerStyle = .overlay
+    scrollView.hasVerticalScroller = true
+    scrollView.automaticallyAdjustsContentInsets = false
+    scrollView.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 76, right: 0)
+    scrollView.scrollerInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+    scrollView.documentView = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 2000))
+    scrollView.tile()
+
+    if let vScroller = scrollView.verticalScroller {
+        #expect(abs(vScroller.frame.height - 324) < 1)
+    }
+    scrollView.scrollerInsets = NSEdgeInsets(top: 42, left: 0, bottom: 0, right: 0)
+    scrollView.tile()
+    if let vScroller = scrollView.verticalScroller {
+        #expect(abs(vScroller.frame.minY - 42) < 1)
+        #expect(abs(vScroller.frame.height - 282) < 1)
+    }
+}
+
+@Test("NativeTrackRowCellView supports chart badges up to #100 and NativeTableFlippedDocumentView places footer below table")
+@MainActor
+func testNativeTrackChartBadgeAndFooterLayout() {
+    let track = YMTrack(
+        id: "chart-100",
+        title: "Chart Hit",
+        durationMs: 210_000,
+        artists: [YMArtist(id: "a1", name: "Artist")],
+        albums: [YMAlbum(id: "alb1", title: "Album")],
+        coverUri: nil
+    )
+    let cell = NativeTrackRowCellView(frame: NSRect(x: 0, y: 0, width: 820, height: NativeTrackRowMetrics.totalRowHeight))
+    cell.configure(
+        track: track,
+        rowIndex: 99,
+        palette: NativeTrackRowPalette(from: .graphite),
+        horizontalPadding: 14,
+        showAlbum: true,
+        isCompactWidth: false,
+        isMiniWidth: false,
+        isSelected: false,
+        isSelectionMode: false,
+        isCurrentTrack: false,
+        isPlaying: false,
+        isLiked: false,
+        offlinePhase: .notDownloaded,
+        isShowingAIBadges: false,
+        aiStatus: .unknown,
+        hoverTarget: .none,
+        isHostVisible: true,
+        chartBadge: NativeTrackChartBadge(position: 100, progress: "up")
+    )
+
+    let rankField = cell.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == "100" }
+    #expect(rankField != nil)
+    if let rankField {
+        let required = ceil(rankField.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: 100, height: 100)).width)
+        #expect(rankField.frame.width >= required)
+    }
+    #expect(NativeTrackRowMetrics.indexColumnWidth(isMiniWidth: false, isChartStyle: true) == 50)
+    #expect(NativeTrackRowMetrics.indexColumnWidth(isMiniWidth: true, isChartStyle: true) == 46)
+
+    // Verify optional footerContentView lays out directly beneath tableView
+    let tableView = NativeTracksNSTableView()
+    tableView.rowHeight = NativeTrackRowMetrics.totalRowHeight
+    let doc = NativeTableFlippedDocumentView(tableView: tableView)
+    let header = NSView()
+    let footer = NSView()
+    doc.headerView = header
+    doc.headerHeight = 120
+    doc.footerContentView = footer
+    doc.footerContentHeight = 240
+    doc.footerHeight = 44
+    doc.updateDocumentLayout(availableWidth: 800)
+
+    #expect(header.frame == CGRect(x: 0, y: 0, width: 800, height: 120))
+    #expect(tableView.isHidden == true)
+    #expect(footer.frame == CGRect(x: 0, y: 120, width: 800, height: 240))
+    #expect(doc.footerView.frame == CGRect(x: 0, y: 360, width: 800, height: 44))
+    #expect(abs(doc.frame.height - 404) < 0.5)
+}
+
+@Test("NativeTrackTableView preserves full height of horizontal carousels in header and footer")
+@MainActor
+func testNativeTrackTableHorizontalCarouselHeight() {
+    let tracks = [
+        YMTrack(
+            id: "t1",
+            title: "Track 1",
+            durationMs: 180_000,
+            artists: [YMArtist(id: "a1", name: "Artist 1")],
+            albums: [YMAlbum(id: "alb1", title: "Album 1")],
+            coverUri: nil
+        )
+    ]
+
+    let view = NativeTrackTableView(
+        tracks: tracks,
+        showAlbum: true,
+        isCompactWidth: false,
+        isMiniWidth: false,
+        themeKey: "graphite_D",
+        onPlayTrack: { _ in }
+    ) {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Исполнители")
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 16) {
+                    ForEach(0..<12, id: \.self) { _ in
+                        Color.blue.frame(width: 114, height: 169)
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 10)
+            }
+            Text("Треки")
+        }
+    } footer: {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Альбомы")
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 16) {
+                    ForEach(0..<12, id: \.self) { _ in
+                        Color.red.frame(width: 150, height: 190)
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 12)
+            }
+        }
+    }
+
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 700, height: 600),
+        styleMask: [.titled],
+        backing: .buffered,
+        defer: false
+    )
+    window.isReleasedWhenClosed = false
+    let hosting = NSHostingView(rootView: view)
+    window.contentView = hosting
+    hosting.layoutSubtreeIfNeeded()
+    window.displayIfNeeded()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    hosting.layoutSubtreeIfNeeded()
+    window.displayIfNeeded()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+    func findDoc(_ root: NSView) -> NativeTableFlippedDocumentView? {
+        if let doc = root as? NativeTableFlippedDocumentView { return doc }
+        for sub in root.subviews {
+            if let found = findDoc(sub) { return found }
+        }
+        return nil
+    }
+
+    func findInnerScrollViews(_ root: NSView) -> [NSScrollView] {
+        var result: [NSScrollView] = []
+        if let sv = root as? NSScrollView { result.append(sv) }
+        for sub in root.subviews {
+            result.append(contentsOf: findInnerScrollViews(sub))
+        }
+        return result
+    }
+
+    let doc = findDoc(hosting)
+    #expect(doc != nil)
+    if let doc {
+        #expect(doc.headerHeight >= 200)
+        #expect(doc.footerContentHeight >= 220)
+        let headerScrollViews = doc.headerView.map { findInnerScrollViews($0) } ?? []
+        let footerScrollViews = doc.footerContentView.map { findInnerScrollViews($0) } ?? []
+        #expect(!headerScrollViews.isEmpty)
+        #expect(!footerScrollViews.isEmpty)
+        if let hsv = headerScrollViews.first {
+            #expect(hsv.frame.height >= 180)
+            #expect((hsv.documentView?.frame.width ?? 0) > hsv.frame.width)
+        }
+        if let fsv = footerScrollViews.first {
+            #expect(fsv.frame.height >= 200)
+            #expect((fsv.documentView?.frame.width ?? 0) > fsv.frame.width)
+        }
+    }
+    window.close()
+}
+
+@Test("YMCarouselScrollAxis routes vertical and non-overflowing gestures to outer scroll view")
+@MainActor
+func testYMHorizontalCarouselScrollAxisAndSizing() {
+    #expect(YMCarouselScrollAxis.resolve(dx: 0, dy: 12, canScrollHorizontally: true) == .vertical)
+    #expect(YMCarouselScrollAxis.resolve(dx: 6, dy: 6, canScrollHorizontally: true) == .vertical)
+    #expect(YMCarouselScrollAxis.resolve(dx: 14, dy: 4, canScrollHorizontally: true) == .horizontal)
+    #expect(YMCarouselScrollAxis.resolve(dx: 20, dy: 0, canScrollHorizontally: false) == .vertical)
+    #expect(YMCarouselScrollAxis.resolve(dx: 0, dy: -10, canScrollHorizontally: false) == .vertical)
+
+    // Verify YMHorizontalCarousel sizes properly for both single non-overflowing and wide overflowing strips.
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 700, height: 600),
+        styleMask: [.titled],
+        backing: .buffered,
+        defer: false
+    )
+    window.isReleasedWhenClosed = false
+    let root = VStack(alignment: .leading, spacing: 0) {
+        YMHorizontalCarousel(resetKey: "single") {
+            HStack(spacing: 16) {
+                Color.orange.frame(width: 150, height: 190)
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
+        }
+        YMHorizontalCarousel(resetKey: "wide") {
+            HStack(spacing: 16) {
+                ForEach(0..<10, id: \.self) { _ in
+                    Color.red.frame(width: 150, height: 190)
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
+        }
+    }
+    .frame(maxWidth: .infinity, alignment: .topLeading)
+    .fixedSize(horizontal: false, vertical: true)
+
+    let hosting = NSHostingView(rootView: root)
+    window.contentView = hosting
+    hosting.layoutSubtreeIfNeeded()
+    window.displayIfNeeded()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+    func findCarousels(_ v: NSView) -> [YMHorizontalCarouselScrollView] {
+        var out: [YMHorizontalCarouselScrollView] = []
+        if let c = v as? YMHorizontalCarouselScrollView { out.append(c) }
+        for sub in v.subviews { out.append(contentsOf: findCarousels(sub)) }
+        return out
+    }
+
+    let carousels = findCarousels(hosting)
+    #expect(carousels.count == 2)
+    if carousels.count == 2 {
+        #expect(carousels[0].canScrollHorizontally == false)
+        #expect(carousels[0].horizontalScrollElasticity == .none)
+        #expect(carousels[0].frame.height >= 210)
+        #expect(carousels[1].canScrollHorizontally == true)
+        #expect(carousels[1].horizontalScrollElasticity == .allowed)
+        #expect(carousels[1].frame.height >= 210)
+    }
+    window.close()
 }
 
 

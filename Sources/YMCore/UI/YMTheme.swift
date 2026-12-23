@@ -264,27 +264,12 @@ public struct YMAmbientCoverGlowModifier: ViewModifier {
     public func body(content: Content) -> some View {
         content
             .background {
-                if let image = glowImage {
-                    Image(nsImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .scaleEffect(1.28)
-                        .opacity(YMTheme.isLight ? opacity * 0.78 : opacity)
-                        .mask(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: .black, location: 0.0),
-                                    .init(color: .black.opacity(0.65), location: 0.50),
-                                    .init(color: .clear, location: 1.0)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                        .clipped()
-                        .allowsHitTesting(false)
-                        .animation(.easeInOut(duration: 0.35), value: loadedUri)
-                }
+                YMAmbientGlowRepresentable(
+                    image: glowImage,
+                    opacity: Float(YMTheme.isLight ? opacity * 0.78 : opacity)
+                )
+                .ignoresSafeArea(.container, edges: .top)
+                .allowsHitTesting(false)
             }
             .task(id: coverUri ?? "") {
                 guard let uri = coverUri, !uri.isEmpty else {
@@ -297,6 +282,262 @@ public struct YMAmbientCoverGlowModifier: ViewModifier {
                 glowImage = blurred
                 loadedUri = uri
             }
+    }
+}
+
+/// Observes `AudioPlayerEngine.shared.currentTrack` inside an isolated modifier so host `List` views
+/// never re-evaluate their `ForEach` when the active wave track changes.
+public struct YMWaveAmbientCoverGlowModifier: ViewModifier {
+    let opacity: Double
+    @UIState private var audioEngine = AudioPlayerEngine.shared
+
+    public init(opacity: Double = 0.28) {
+        self.opacity = opacity
+    }
+
+    public func body(content: Content) -> some View {
+        let coverUri = audioEngine.isWaveMode ? audioEngine.currentTrack?.effectiveCoverUri : nil
+        content.modifier(YMAmbientCoverGlowModifier(coverUri: coverUri, opacity: opacity))
+    }
+}
+
+private struct YMAmbientGlowRepresentable: NSViewRepresentable {
+    let image: NSImage?
+    let opacity: Float
+
+    func makeNSView(context: Context) -> YMAmbientGlowNSView {
+        let view = YMAmbientGlowNSView()
+        view.update(image: image, opacity: opacity)
+        return view
+    }
+
+    func updateNSView(_ nsView: YMAmbientGlowNSView, context: Context) {
+        nsView.update(image: image, opacity: opacity)
+        nsView.attachIfNeeded()
+    }
+
+    static func dismantleNSView(_ nsView: YMAmbientGlowNSView, coordinator: ()) {
+        nsView.detach()
+    }
+}
+
+@MainActor
+private final class YMAmbientGlowNSView: NSView {
+    private let imageLayer = CALayer()
+    private let maskLayer = CAGradientLayer()
+    private weak var currentImage: NSImage?
+    private weak var observedClipView: NSClipView?
+    private var boundsObserver: (any NSObjectProtocol)?
+    private var hasScheduledDeferredAttach = false
+    private var hasScheduledReverify = false
+    private var attachmentGeneration: UInt64 = 0
+    private var currentScrollY: CGFloat = 0
+    private var lastBaseGlowSize: CGSize = .zero
+    private var lastAppliedPositionY: CGFloat = -.greatestFiniteMagnitude
+    private var lastAppliedScaleY: CGFloat = -1
+
+    private static let nullActions: [String: CAAction] = [
+        "bounds": NSNull(),
+        "position": NSNull(),
+        "frame": NSNull(),
+        "transform": NSNull(),
+        "contents": NSNull(),
+        "opacity": NSNull()
+    ]
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        layer?.actions = Self.nullActions
+
+        // Pin anchor to top edge so scrolling translates `position.y` and rubber-band overscroll
+        // scales on GPU without resizing `maskLayer.frame` or re-rasterizing the gradient mask.
+        imageLayer.anchorPoint = CGPoint(x: 0.5, y: 1.0)
+        imageLayer.contentsGravity = .resizeAspectFill
+        imageLayer.masksToBounds = true
+        imageLayer.opacity = 0
+        imageLayer.actions = Self.nullActions
+
+        maskLayer.colors = [
+            NSColor.black.cgColor,
+            NSColor.black.withAlphaComponent(0.72).cgColor,
+            NSColor.black.withAlphaComponent(0.28).cgColor,
+            NSColor.clear.cgColor
+        ]
+        maskLayer.locations = [0.0, 0.35, 0.72, 1.0]
+        // Default AppKit unflipped coordinates: y = 1.0 is top, y = 0.0 is bottom
+        maskLayer.startPoint = CGPoint(x: 0.5, y: 1.0)
+        maskLayer.endPoint = CGPoint(x: 0.5, y: 0.0)
+        maskLayer.actions = Self.nullActions
+        imageLayer.mask = maskLayer
+
+        layer?.addSublayer(imageLayer)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            detach()
+        } else {
+            attachIfNeeded()
+        }
+    }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        attachIfNeeded()
+    }
+
+    override func layout() {
+        super.layout()
+        if let obs = observedClipView {
+            if obs.window !== window || obs.documentView == nil || obs.isHiddenOrHasHiddenAncestor {
+                detach()
+                attachIfNeeded()
+            }
+        } else {
+            attachIfNeeded()
+        }
+        updateGlowFrame()
+    }
+
+    func update(image: NSImage?, opacity: Float) {
+        let imageChanged = (currentImage !== image)
+        if imageChanged {
+            currentImage = image
+            let cgImage = image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            let transition = CATransition()
+            transition.type = .fade
+            transition.duration = 0.35
+            transition.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            imageLayer.add(transition, forKey: "ym.ambient.fade")
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            imageLayer.contents = cgImage
+            imageLayer.opacity = (cgImage != nil) ? opacity : 0
+            CATransaction.commit()
+        } else if currentImage != nil && imageLayer.opacity != opacity {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            imageLayer.opacity = opacity
+            CATransaction.commit()
+        }
+        updateGlowFrame()
+    }
+
+    func attachIfNeeded() {
+        guard let clipView = ymFindSiblingClipView(from: self) else {
+            if window != nil && !hasScheduledDeferredAttach {
+                hasScheduledDeferredAttach = true
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.hasScheduledDeferredAttach = false
+                    self.attachIfNeeded()
+                }
+            }
+            return
+        }
+        guard observedClipView !== clipView else { return }
+        detach()
+        observedClipView = clipView
+        clipView.postsBoundsChangedNotifications = true
+        let gen = attachmentGeneration
+        boundsObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: clipView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.syncScrollOffset()
+            }
+        }
+        syncScrollOffset()
+        if !hasScheduledReverify {
+            hasScheduledReverify = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.hasScheduledReverify = false
+                guard self.window != nil, self.attachmentGeneration == gen else { return }
+                if let obs = self.observedClipView,
+                   (obs.window !== self.window || obs.documentView == nil || obs.isHiddenOrHasHiddenAncestor) {
+                    self.detach()
+                    self.attachIfNeeded()
+                } else if let fresh = ymFindSiblingClipView(from: self), fresh !== self.observedClipView {
+                    self.attachIfNeeded()
+                }
+            }
+        }
+    }
+
+    func detach() {
+        attachmentGeneration &+= 1
+        if let obs = boundsObserver {
+            NotificationCenter.default.removeObserver(obs)
+            boundsObserver = nil
+        }
+        observedClipView = nil
+    }
+
+    private func syncScrollOffset() {
+        guard let clipView = observedClipView,
+              let window,
+              clipView.window === window,
+              clipView.documentView != nil else { return }
+        let y: CGFloat
+        if clipView.isFlipped {
+            y = clipView.bounds.origin.y + clipView.contentInsets.top
+        } else {
+            let docHeight = clipView.documentView?.bounds.height ?? 0
+            y = docHeight - clipView.bounds.maxY + clipView.contentInsets.top
+        }
+        if abs(currentScrollY - y) > 0.25 {
+            currentScrollY = y
+            updateGlowFrame()
+        }
+    }
+
+    private func updateGlowFrame() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let baseGlowHeight = max(360, min(520, bounds.height * 0.68))
+        let baseSize = CGSize(width: bounds.width, height: baseGlowHeight)
+        let pullDown = max(0, -currentScrollY)
+        let scrollUp = max(0, currentScrollY)
+        let nextPositionY = bounds.height + scrollUp
+        let nextScaleY = pullDown > 0 ? ((baseGlowHeight + pullDown) / baseGlowHeight) : 1.0
+
+        let sizeChanged = (lastBaseGlowSize != baseSize)
+        let posChanged = abs(lastAppliedPositionY - nextPositionY) > 0.25
+        let scaleChanged = abs(lastAppliedScaleY - nextScaleY) > 0.001
+        guard sizeChanged || posChanged || scaleChanged else { return }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if sizeChanged {
+            lastBaseGlowSize = baseSize
+            imageLayer.bounds = CGRect(origin: .zero, size: baseSize)
+            maskLayer.frame = CGRect(origin: .zero, size: baseSize)
+        }
+        if sizeChanged || posChanged {
+            lastAppliedPositionY = nextPositionY
+            imageLayer.position = CGPoint(x: bounds.width * 0.5, y: nextPositionY)
+        }
+        if scaleChanged {
+            lastAppliedScaleY = nextScaleY
+            imageLayer.transform = (nextScaleY == 1.0)
+                ? CATransform3DIdentity
+                : CATransform3DMakeScale(1.0, nextScaleY, 1.0)
+        }
+        CATransaction.commit()
     }
 }
 
@@ -334,6 +575,10 @@ public extension View {
 
     func ymAmbientCoverGlow(coverUri: String?, opacity: Double = 0.22) -> some View {
         modifier(YMAmbientCoverGlowModifier(coverUri: coverUri, opacity: opacity))
+    }
+
+    func ymWaveAmbientCoverGlow(opacity: Double = 0.28) -> some View {
+        modifier(YMWaveAmbientCoverGlowModifier(opacity: opacity))
     }
 }
 

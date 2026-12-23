@@ -29,11 +29,44 @@ public struct ArtistAllTracksView: View {
     }
 
     public var body: some View {
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 20) {
+        let bottomInset = NativeTrackRowMetrics.bottomInset(
+            isAbovePlayerLyricsVisible: coordinator.isLyricsPresented && coordinator.lyricsPosition == .abovePlayer
+        )
+
+        NativeTrackTableView(
+            tracks: tracks,
+            showAlbum: true,
+            isCompactWidth: windowState.isCompactWidth,
+            isMiniWidth: windowState.isMiniWidth,
+            themeKey: YMTheme.themeRevisionKey,
+            horizontalPadding: NativeTrackRowMetrics.defaultHorizontalPadding,
+            topScrollerInset: 44,
+            bottomInset: bottomInset,
+            isLoadingMore: isLoadingMore,
+            onPlayTrack: { track in
+                audioEngine.isWaveMode = false
+                if let index = tracks.firstIndex(where: { $0.id == track.id }) {
+                    audioEngine.setQueue(tracks, startingAt: index)
+                    attachArtistQueueContinuation()
+                }
+            },
+            onLoadMore: {
+                loadNextPageIfNeeded()
+            },
+            onScrollOffsetChange: { scrollY in
+                let threshold: CGFloat = 72
+                let hysteresis: CGFloat = 6
+                let next = isScrolled ? (scrollY > threshold - hysteresis) : (scrollY > threshold + hysteresis)
+                if next != isScrolled {
+                    isScrolled = next
+                }
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 0) {
                 headerSection
                     .padding(.horizontal, windowState.isMiniWidth ? 16 : 24)
                     .padding(.top, 54)
+                    .padding(.bottom, 20)
 
                 if isInitialLoading && tracks.isEmpty {
                     VStack(spacing: 14) {
@@ -69,46 +102,16 @@ public struct ArtistAllTracksView: View {
                     }
                     .frame(maxWidth: .infinity, minHeight: 240)
                 } else {
-                    TrackTableView(
-                        tracks: tracks,
-                        onPlayTrack: { track in
-                            audioEngine.isWaveMode = false
-                            if let index = tracks.firstIndex(where: { $0.id == track.id }) {
-                                audioEngine.setQueue(tracks, startingAt: index)
-                                attachArtistQueueContinuation()
-                            }
-                        },
-                        onLoadMore: {
-                            loadNextPageIfNeeded()
-                        },
-                        showAlbum: true
-                    )
-                    .padding(.horizontal, 14)
-
-                    if isLoadingMore {
-                        HStack {
-                            Spacer()
-                            ProgressView()
-                                .scaleEffect(0.85)
-                            Spacer()
-                        }
-                        .padding(.vertical, 10)
-                    }
-                }
-            }
-            .padding(.bottom, 28)
-            .background(alignment: .top) {
-                if #unavailable(macOS 15.0) {
-                    YMScrollTopSentinel(
-                        coordinateSpaceName: "artist_all_tracks_scroll",
-                        threshold: 72,
-                        isScrolled: $isScrolled
+                    NativeTrackTableHeaderRow(
+                        showAlbum: true,
+                        isCompactWidth: windowState.isCompactWidth,
+                        isMiniWidth: windowState.isMiniWidth,
+                        horizontalPadding: NativeTrackRowMetrics.defaultHorizontalPadding
                     )
                 }
             }
         }
-        .ymTrackScrollOffset(threshold: 72, isScrolled: $isScrolled)
-        .coordinateSpace(name: "artist_all_tracks_scroll")
+        .ignoresSafeArea(.container, edges: .bottom)
         .overlay(alignment: .top) {
             YMStickyDetailTopBar(
                 backTitle: "Назад",

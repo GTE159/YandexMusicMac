@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 fileprivate func formatTrackCount(_ count: Int) -> String {
     let mod10 = count % 10
@@ -29,6 +30,7 @@ public struct PlaylistsView: View {
     @UIState private var quickPlayTask: Task<Void, Never>? = nil
     @UIState private var isGridScrolled = false
     @UIState private var isDetailScrolled = false
+    @UIState private var playlistDefocusTrigger: Int = 0
 
     @UIState private var isCreateSheetPresented = false
     @UIState private var playlistBeingEdited: YMPlaylist? = nil
@@ -129,6 +131,17 @@ public struct PlaylistsView: View {
             playlistDetailTask = nil
             quickPlayTask?.cancel()
             quickPlayTask = nil
+            defocusPlaylistSearchField()
+        }
+        .onChange(of: coordinator.selectedSection) { _, newSection in
+            if newSection != .playlists {
+                defocusPlaylistSearchField()
+            }
+        }
+        .onChange(of: coordinator.path) { _, newPath in
+            if !newPath.isEmpty {
+                defocusPlaylistSearchField()
+            }
         }
         .onChange(of: playlistFilterQuery) { _, _ in
             updateCachedDisplayedTracks()
@@ -141,9 +154,9 @@ public struct PlaylistsView: View {
     // MARK: - Playlists Grid View
 
     private var playlistsGridView: some View {
-        ScrollView(.vertical) {
+        List {
+            // Header (adaptive for narrow windows)
             VStack(alignment: .leading, spacing: 20) {
-                // Header (adaptive for narrow windows)
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .center, spacing: 12) {
                         playlistsTitleBlock
@@ -161,102 +174,101 @@ public struct PlaylistsView: View {
 
                 Divider()
                     .padding(.horizontal, windowState.isMiniWidth ? 16 : 24)
-
-                if let error = playlistsService.errorMessage {
-                    HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundColor(.orange)
-                        Text(error)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Повторить") {
-                            loadPlaylists()
-                        }
-                        .buttonStyle(YMGlassPillButtonStyle(primary: true, height: 28))
-                    }
-                    .padding(14)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.1)))
-                    .padding(.horizontal, 24)
-                }
-
-                if isLoadingPlaylists && playlists.isEmpty {
-                    VStack(spacing: 14) {
-                        ProgressView()
-                            .scaleEffect(1.2)
-                        Text("Загрузка ваших плейлистов...")
-                            .font(.caption)
-                            .foregroundStyle(YMTheme.fg40)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 300)
-                } else if playlists.isEmpty {
-                    VStack(spacing: 14) {
-                        Image(systemName: "music.note.list")
-                            .font(.system(size: 44))
-                            .foregroundStyle(YMTheme.fg40)
-                        Text("Плейлисты не найдены")
-                            .font(.headline)
-                            .foregroundStyle(YMTheme.fg)
-                        Text("Создайте свой первый плейлист прямо здесь или добавьте подборки в Яндекс Музыке")
-                            .font(.subheadline)
-                            .foregroundStyle(YMTheme.fg60)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 24)
-
-                        Button {
-                            isCreateSheetPresented = true
-                        } label: {
-                            Label("Создать плейлист", systemImage: "plus")
-                        }
-                        .buttonStyle(YMGlassPillButtonStyle(primary: true, height: 34))
-                        .padding(.top, 4)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 300)
-                } else {
-                    let cardSize: CGFloat = windowState.isCompactWidth ? 140 : 160
-                    let spacing: CGFloat = 20
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: cardSize, maximum: 200), spacing: spacing)], spacing: spacing) {
-                        ForEach(playlists) { playlist in
-                            PlaylistCardItem(
-                                playlist: playlist,
-                                cardSize: cardSize,
-                                onSelect: {
-                                    selectPlaylist(playlist)
-                                },
-                                onPlay: {
-                                    playPlaylistImmediately(playlist, shuffle: false, startWave: false)
-                                },
-                                onShuffle: {
-                                    playPlaylistImmediately(playlist, shuffle: true, startWave: false)
-                                },
-                                onWave: {
-                                    playPlaylistImmediately(playlist, shuffle: false, startWave: true)
-                                },
-                                onEdit: {
-                                    playlistBeingEdited = playlist
-                                },
-                                onDelete: {
-                                    playlistPendingDelete = playlist
-                                }
-                            )
-                        }
-                    }
-                    .padding(.horizontal, windowState.isMiniWidth ? 16 : 24)
-                }
             }
-            .padding(.bottom, 60)
-            .background(alignment: .top) {
-                if #unavailable(macOS 15.0) {
-                    YMScrollTopSentinel(
-                        coordinateSpaceName: "playlists_grid_scroll",
-                        threshold: 52,
-                        isScrolled: $isGridScrolled
-                    )
+            .ymCleanListRow(insets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 0))
+
+            if let error = playlistsService.errorMessage {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.orange)
+                    Text(error)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Повторить") {
+                        loadPlaylists()
+                    }
+                    .buttonStyle(YMGlassPillButtonStyle(primary: true, height: 28))
                 }
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.1)))
+                .padding(.horizontal, 24)
+                .ymCleanListRow(insets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 0))
             }
+
+            if isLoadingPlaylists && playlists.isEmpty {
+                VStack(spacing: 14) {
+                    ProgressView()
+                        .scaleEffect(1.2)
+                    Text("Загрузка ваших плейлистов...")
+                        .font(.caption)
+                        .foregroundStyle(YMTheme.fg40)
+                }
+                .frame(maxWidth: .infinity, minHeight: 300)
+                .ymCleanListRow()
+            } else if playlists.isEmpty {
+                VStack(spacing: 14) {
+                    Image(systemName: "music.note.list")
+                        .font(.system(size: 44))
+                        .foregroundStyle(YMTheme.fg40)
+                    Text("Плейлисты не найдены")
+                        .font(.headline)
+                        .foregroundStyle(YMTheme.fg)
+                    Text("Создайте свой первый плейлист прямо здесь или добавьте подборки в Яндекс Музыке")
+                        .font(.subheadline)
+                        .foregroundStyle(YMTheme.fg60)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+
+                    Button {
+                        isCreateSheetPresented = true
+                    } label: {
+                        Label("Создать плейлист", systemImage: "plus")
+                    }
+                    .buttonStyle(YMGlassPillButtonStyle(primary: true, height: 34))
+                    .padding(.top, 4)
+                }
+                .frame(maxWidth: .infinity, minHeight: 300)
+                .ymCleanListRow()
+            } else {
+                let cardSize: CGFloat = windowState.isCompactWidth ? 140 : 160
+                let spacing: CGFloat = 20
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: cardSize, maximum: 200), spacing: spacing)], spacing: spacing) {
+                    ForEach(playlists) { playlist in
+                        PlaylistCardItem(
+                            playlist: playlist,
+                            cardSize: cardSize,
+                            onSelect: {
+                                selectPlaylist(playlist)
+                            },
+                            onPlay: {
+                                playPlaylistImmediately(playlist, shuffle: false, startWave: false)
+                            },
+                            onShuffle: {
+                                playPlaylistImmediately(playlist, shuffle: true, startWave: false)
+                            },
+                            onWave: {
+                                playPlaylistImmediately(playlist, shuffle: false, startWave: true)
+                            },
+                            onEdit: {
+                                playlistBeingEdited = playlist
+                            },
+                            onDelete: {
+                                playlistPendingDelete = playlist
+                            }
+                        )
+                    }
+                }
+                .padding(.horizontal, windowState.isMiniWidth ? 16 : 24)
+                .ymCleanListRow(insets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 0))
+            }
+
+            Color.clear
+                .frame(height: 60)
+                .ymCleanListRow()
         }
+        .ymCleanListStyle()
         .ymTrackScrollOffset(threshold: 52, isScrolled: $isGridScrolled)
-        .coordinateSpace(name: "playlists_grid_scroll")
         .overlay(alignment: .top) {
             YMStickyTopBar(title: "Плейлисты", isVisible: isGridScrolled)
         }
@@ -309,210 +321,71 @@ public struct PlaylistsView: View {
 
     // MARK: - Playlist Detail View
 
-    private func playlistDetailView(playlist: YMPlaylist) -> some View {
-        ScrollView(.vertical) {
-            VStack(spacing: 0) {
-                // Playlist Hero Header with atmospheric cover glow
-                let coverSize: CGFloat = windowState.isMiniWidth ? 80 : (windowState.isCompactWidth ? 96 : 150)
-                HStack(alignment: .bottom, spacing: windowState.isCompactWidth ? 16 : 24) {
-                    CachedCoverImage(
-                        coverUri: playlist.coverUri,
-                        size: .large,
-                        displaySize: coverSize,
-                        cornerRadius: YMTheme.cornerRadiusLarge
-                    )
-                    .frame(width: coverSize, height: coverSize)
-                    .shadow(color: YMTheme.shadowColor, radius: 18, y: 8)
-
-                    VStack(alignment: .leading, spacing: windowState.isCompactWidth ? 6 : 8) {
-                        HStack(spacing: 8) {
-                            Text("ПЛЕЙЛИСТ")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(YMTheme.fg40)
-                                .tracking(1.2)
-
-                            if playlist.isPrivate {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "lock.fill")
-                                        .font(.system(size: 9))
-                                    Text("Приватный")
-                                        .font(.system(size: 10, weight: .semibold))
-                                }
-                                .foregroundStyle(YMTheme.fg60)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(YMTheme.surfaceComponent))
-                            }
-                        }
-
-                        Text(playlist.title)
-                            .font(.system(size: windowState.isCompactWidth ? 22 : 28, weight: .bold))
-                            .foregroundStyle(YMTheme.fg)
-                            .lineLimit(2)
-
-                        if let desc = playlist.description, !desc.isEmpty {
-                            Text(desc)
-                                .font(.system(size: 13))
-                                .foregroundStyle(YMTheme.fg80)
-                                .lineLimit(3)
-                        }
-
-                        let effectiveCount = playlistTracks.isEmpty ? (playlist.trackCount ?? 0) : playlistTracks.count
-                        Text(formatTrackCount(effectiveCount))
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(YMTheme.fg60)
-                            .lineLimit(1)
-
-                        // Adaptive Actions Bar
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 10) {
-                                playlistPlayButton(title: "Слушать всё", height: 34)
-                                playlistShuffleButton(title: "Перемешать", height: 34)
-                                playlistWaveButton(playlist: playlist, title: "Волна по плейлисту", height: 34)
-                                BatchDownloadButton(tracks: playlistTracks, height: 34, compact: false)
-                                playlistEditButton(playlist: playlist, height: 34)
-                                playlistDeleteButton(playlist: playlist, height: 34)
-                            }
-
-                            HStack(spacing: 8) {
-                                playlistPlayButton(title: "Слушать", height: 30)
-                                playlistShuffleButton(title: "Микс", height: 30)
-                                playlistWaveButton(playlist: playlist, title: "Волна", height: 30)
-                                BatchDownloadButton(tracks: playlistTracks, height: 30, compact: true)
-                                playlistEditButton(playlist: playlist, height: 30)
-                                playlistDeleteButton(playlist: playlist, height: 30)
-                            }
-
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(spacing: 8) {
-                                    playlistPlayButton(title: "Слушать", height: 30)
-                                    playlistShuffleButton(title: "Микс", height: 30)
-                                    BatchDownloadButton(tracks: playlistTracks, height: 30, compact: true)
-                                    playlistEditButton(playlist: playlist, height: 30)
-                                    playlistDeleteButton(playlist: playlist, height: 30)
-                                }
-                                playlistWaveButton(playlist: playlist, title: "Волна по плейлисту", height: 30)
-                            }
-                        }
-                        .padding(.top, 4)
-                    }
-
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, windowState.isMiniWidth ? 16 : 24)
-                .padding(.top, 52)
-                .padding(.bottom, 16)
-                .ymAmbientCoverGlow(coverUri: playlist.coverUri, opacity: 0.24)
-
-                // Filter Bar inside playlist
-                HStack(spacing: 10) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12))
-                        .foregroundStyle(YMTheme.fg40)
-
-                    TextField("Поиск по названиям треков и артистам...", text: $playlistFilterQuery)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13))
-
-                    if !playlistFilterQuery.isEmpty {
-                        Button {
-                            playlistFilterQuery = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(YMTheme.fg40)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(YMTheme.surfaceComponent)
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(YMTheme.border, lineWidth: 1))
-                )
-                .padding(.horizontal, 24)
-                .padding(.bottom, 10)
-
-                Divider()
-                    .overlay(YMTheme.border)
-                    .padding(.horizontal, 24)
-
-                if let detailError = detailErrorMessage {
-                    HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundColor(.orange)
-                        Text(detailError)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    .padding(12)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.1)))
-                    .padding(.horizontal, 24)
-                    .padding(.top, 10)
-                }
-
-                if isLoadingTracks && playlistTracks.isEmpty {
-                    VStack(spacing: 14) {
-                        ProgressView()
-                        Text("Загрузка треков...")
-                            .font(.caption)
-                            .foregroundStyle(YMTheme.fg40)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 200)
-                } else if displayedPlaylistTracks.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: "music.note")
-                            .font(.system(size: 36))
-                            .foregroundStyle(YMTheme.fg40)
-                        Text(playlistFilterQuery.isEmpty ? "В плейлисте пока нет треков" : "Ничего не найдено по запросу")
-                            .font(.headline)
-                            .foregroundStyle(YMTheme.fg)
-                        if playlistFilterQuery.isEmpty {
-                            Text("Нажмите правой кнопкой на любой трек в приложении и выберите «Добавить в плейлист»")
-                                .font(.subheadline)
-                                .foregroundStyle(YMTheme.fg60)
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 28)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 200)
-                } else {
-                    TrackTableView(
-                        tracks: displayedPlaylistTracks,
-                        onPlayTrack: { track in
-                            audioEngine.isWaveMode = false
-                            if let idx = displayedPlaylistTracks.firstIndex(where: { $0.id == track.id }) {
-                                audioEngine.setQueue(displayedPlaylistTracks, startingAt: idx)
-                            }
-                        },
-                        onRemoveFromPlaylist: { track, displayedIdx in
-                            removeTrackFromSelectedPlaylist(track: track, displayedIdx: displayedIdx, playlist: playlist)
-                        }
-                    )
-                    .padding(.horizontal, 14)
-                }
-            }
-            .padding(.bottom, 80)
-            .background(alignment: .top) {
-                if #unavailable(macOS 15.0) {
-                    YMScrollTopSentinel(
-                        coordinateSpaceName: "playlist_detail_scroll",
-                        threshold: 84,
-                        isScrolled: $isDetailScrolled
-                    )
-                }
-            }
+    private func defocusPlaylistSearchField() {
+        playlistDefocusTrigger &+= 1
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow,
+           WindowState.shared.isValidAppWindow(window),
+           window.firstResponder is NSTextView || window.firstResponder is NSTextField {
+            window.makeFirstResponder(nil)
         }
-        .ymTrackScrollOffset(threshold: 84, isScrolled: $isDetailScrolled)
-        .coordinateSpace(name: "playlist_detail_scroll")
+    }
+
+    private func playlistDetailView(playlist: YMPlaylist) -> some View {
+        let currentTracks = displayedPlaylistTracks
+        let bottomInset = NativeTrackRowMetrics.bottomInset(
+            isAbovePlayerLyricsVisible: coordinator.isLyricsPresented && coordinator.lyricsPosition == .abovePlayer
+        )
+
+        return NativeTrackTableView(
+            tracks: currentTracks,
+            showAlbum: true,
+            isCompactWidth: windowState.isCompactWidth,
+            isMiniWidth: windowState.isMiniWidth,
+            themeKey: YMTheme.themeRevisionKey,
+            horizontalPadding: NativeTrackRowMetrics.defaultHorizontalPadding,
+            topScrollerInset: 44,
+            bottomInset: bottomInset,
+            onPlayTrack: { track in
+                defocusPlaylistSearchField()
+                audioEngine.isWaveMode = false
+                if let idx = currentTracks.firstIndex(where: { $0.id == track.id }) {
+                    audioEngine.setQueue(currentTracks, startingAt: idx)
+                }
+            },
+            onRemoveFromPlaylist: { track, displayedIdx in
+                removeTrackFromSelectedPlaylist(track: track, displayedIdx: displayedIdx, playlist: playlist)
+            },
+            onScrollOffsetChange: { scrollY in
+                let threshold: CGFloat = 84
+                let hysteresis: CGFloat = 6
+                let next = isDetailScrolled ? (scrollY > threshold - hysteresis) : (scrollY > threshold + hysteresis)
+                if next != isDetailScrolled {
+                    isDetailScrolled = next
+                }
+            }
+        ) {
+            PlaylistDetailHeaderContentView(
+                playlist: playlist,
+                playlistTracks: playlistTracks,
+                displayedPlaylistTracks: currentTracks,
+                isLoadingTracks: isLoadingTracks,
+                detailErrorMessage: detailErrorMessage,
+                filterQuery: $playlistFilterQuery,
+                defocusTrigger: playlistDefocusTrigger,
+                onDefocusRequested: { defocusPlaylistSearchField() },
+                onEdit: { playlistBeingEdited = playlist },
+                onDelete: { playlistPendingDelete = playlist }
+            )
+        }
+        .ignoresSafeArea(.container, edges: .bottom)
+        .ymAmbientCoverGlow(coverUri: playlist.coverUri, opacity: 0.24)
         .overlay(alignment: .top) {
             YMStickyDetailTopBar(
                 backTitle: "Все плейлисты",
                 title: playlist.title,
                 isScrolled: isDetailScrolled
             ) {
+                defocusPlaylistSearchField()
                 playlistDetailTask?.cancel()
                 selectedPlaylist = nil
                 playlistTracks = []
@@ -521,68 +394,6 @@ public struct PlaylistsView: View {
                 isDetailScrolled = false
             }
         }
-    }
-
-    @ViewBuilder
-    private func playlistPlayButton(title: String, height: CGFloat) -> some View {
-        Button {
-            audioEngine.isWaveMode = false
-            audioEngine.setQueue(displayedPlaylistTracks, startingAt: 0)
-        } label: {
-            Label(title, systemImage: "play.fill")
-                .fixedSize(horizontal: true, vertical: false)
-        }
-        .buttonStyle(YMGlassPillButtonStyle(primary: true, height: height))
-        .disabled(displayedPlaylistTracks.isEmpty)
-    }
-
-    @ViewBuilder
-    private func playlistShuffleButton(title: String, height: CGFloat) -> some View {
-        Button {
-            audioEngine.playShuffled(displayedPlaylistTracks)
-        } label: {
-            Label(title, systemImage: "shuffle")
-                .fixedSize(horizontal: true, vertical: false)
-        }
-        .buttonStyle(YMGlassPillButtonStyle(primary: false, height: height))
-        .disabled(displayedPlaylistTracks.isEmpty)
-    }
-
-    @ViewBuilder
-    private func playlistWaveButton(playlist: YMPlaylist, title: String, height: CGFloat) -> some View {
-        Button {
-            audioEngine.startWave(forPlaylist: playlist, tracks: playlistTracks)
-        } label: {
-            Label(title, systemImage: "waveform.path.ecg")
-                .fixedSize(horizontal: true, vertical: false)
-        }
-        .buttonStyle(YMGlassPillButtonStyle(primary: false, height: height))
-        .disabled(playlistTracks.isEmpty)
-    }
-
-    @ViewBuilder
-    private func playlistEditButton(playlist: YMPlaylist, height: CGFloat) -> some View {
-        Button {
-            playlistBeingEdited = playlist
-        } label: {
-            Image(systemName: "pencil")
-                .font(.system(size: 12.5, weight: .semibold))
-        }
-        .buttonStyle(YMGlassPillButtonStyle(primary: false, height: height))
-        .help("Изменить название, описание или приватность")
-    }
-
-    @ViewBuilder
-    private func playlistDeleteButton(playlist: YMPlaylist, height: CGFloat) -> some View {
-        Button {
-            playlistPendingDelete = playlist
-        } label: {
-            Image(systemName: "trash")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(Color.red.opacity(0.85))
-        }
-        .buttonStyle(YMGlassPillButtonStyle(primary: false, height: height))
-        .help("Удалить плейлист")
     }
 
     // MARK: - Actions & Loading
@@ -724,6 +535,269 @@ public struct PlaylistsView: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Playlist Detail Header Content
+
+private struct PlaylistDetailHeaderContentView: View {
+    let playlist: YMPlaylist
+    let playlistTracks: [YMTrack]
+    let displayedPlaylistTracks: [YMTrack]
+    let isLoadingTracks: Bool
+    let detailErrorMessage: String?
+    @Binding var filterQuery: String
+    let defocusTrigger: Int
+    let onDefocusRequested: () -> Void
+    let onEdit: () -> Void
+    let onDelete: () -> Void
+
+    @UIState private var audioEngine = AudioPlayerEngine.shared
+    @UIState private var windowState = WindowState.shared
+    @FocusState private var isSearchFieldFocused: Bool
+
+    var body: some View {
+        let coverSize: CGFloat = windowState.isMiniWidth ? 80 : (windowState.isCompactWidth ? 96 : 150)
+
+        VStack(alignment: .leading, spacing: 0) {
+            // Playlist Hero Header with atmospheric cover glow
+            HStack(alignment: .bottom, spacing: windowState.isCompactWidth ? 16 : 24) {
+                CachedCoverImage(
+                    coverUri: playlist.coverUri,
+                    size: .large,
+                    displaySize: coverSize,
+                    cornerRadius: YMTheme.cornerRadiusLarge
+                )
+                .frame(width: coverSize, height: coverSize)
+                .shadow(color: YMTheme.shadowColor, radius: 18, y: 8)
+
+                VStack(alignment: .leading, spacing: windowState.isCompactWidth ? 6 : 8) {
+                    HStack(spacing: 8) {
+                        Text("ПЛЕЙЛИСТ")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(YMTheme.fg40)
+                            .tracking(1.2)
+
+                        if playlist.isPrivate {
+                            HStack(spacing: 3) {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 9))
+                                Text("Приватный")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundStyle(YMTheme.fg60)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(YMTheme.surfaceComponent))
+                        }
+                    }
+
+                    Text(playlist.title)
+                        .font(.system(size: windowState.isCompactWidth ? 22 : 28, weight: .bold))
+                        .foregroundStyle(YMTheme.fg)
+                        .lineLimit(2)
+
+                    if let desc = playlist.description, !desc.isEmpty {
+                        Text(desc)
+                            .font(.system(size: 13))
+                            .foregroundStyle(YMTheme.fg80)
+                            .lineLimit(3)
+                    }
+
+                    let effectiveCount = playlistTracks.isEmpty ? (playlist.trackCount ?? 0) : playlistTracks.count
+                    Text(formatTrackCount(effectiveCount))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(YMTheme.fg60)
+                        .lineLimit(1)
+
+                    // Adaptive Actions Bar
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) {
+                            playlistPlayButton(title: "Слушать всё", height: 34)
+                            playlistShuffleButton(title: "Перемешать", height: 34)
+                            playlistWaveButton(title: "Волна по плейлисту", height: 34)
+                            BatchDownloadButton(tracks: playlistTracks, height: 34, compact: false)
+                            playlistEditButton(height: 34)
+                            playlistDeleteButton(height: 34)
+                        }
+
+                        HStack(spacing: 8) {
+                            playlistPlayButton(title: "Слушать", height: 30)
+                            playlistShuffleButton(title: "Микс", height: 30)
+                            playlistWaveButton(title: "Волна", height: 30)
+                            BatchDownloadButton(tracks: playlistTracks, height: 30, compact: true)
+                            playlistEditButton(height: 30)
+                            playlistDeleteButton(height: 30)
+                        }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                playlistPlayButton(title: "Слушать", height: 30)
+                                playlistShuffleButton(title: "Микс", height: 30)
+                                BatchDownloadButton(tracks: playlistTracks, height: 30, compact: true)
+                                playlistEditButton(height: 30)
+                                playlistDeleteButton(height: 30)
+                            }
+                            playlistWaveButton(title: "Волна по плейлисту", height: 30)
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, windowState.isMiniWidth ? 16 : 24)
+            .padding(.top, 58)
+            .padding(.bottom, 16)
+
+            // Filter Bar inside playlist
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12))
+                    .foregroundStyle(YMTheme.fg40)
+
+                TextField("Поиск по названиям треков и артистам...", text: $filterQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    .focused($isSearchFieldFocused)
+                    .onSubmit {
+                        isSearchFieldFocused = false
+                        onDefocusRequested()
+                    }
+
+                if !filterQuery.isEmpty {
+                    Button {
+                        filterQuery = ""
+                        isSearchFieldFocused = false
+                        onDefocusRequested()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(YMTheme.fg40)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(YMTheme.surfaceComponent)
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(YMTheme.border, lineWidth: 1))
+            )
+            .padding(.horizontal, 24)
+            .padding(.bottom, 10)
+
+            if let detailError = detailErrorMessage {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.orange)
+                    Text(detailError)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.1)))
+                .padding(.horizontal, 24)
+                .padding(.top, 4)
+                .padding(.bottom, 10)
+            }
+
+            if isLoadingTracks && playlistTracks.isEmpty {
+                VStack(spacing: 14) {
+                    ProgressView()
+                    Text("Загрузка треков...")
+                        .font(.caption)
+                        .foregroundStyle(YMTheme.fg40)
+                }
+                .frame(maxWidth: .infinity, minHeight: 200)
+            } else if displayedPlaylistTracks.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "music.note")
+                        .font(.system(size: 36))
+                        .foregroundStyle(YMTheme.fg40)
+                    Text(filterQuery.isEmpty ? "В плейлисте пока нет треков" : "Ничего не найдено по запросу")
+                        .font(.headline)
+                        .foregroundStyle(YMTheme.fg)
+                    if filterQuery.isEmpty {
+                        Text("Нажмите правой кнопкой на любой трек в приложении и выберите «Добавить в плейлист»")
+                            .font(.subheadline)
+                            .foregroundStyle(YMTheme.fg60)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 200)
+            } else {
+                NativeTrackTableHeaderRow(
+                    showAlbum: true,
+                    isCompactWidth: windowState.isCompactWidth,
+                    isMiniWidth: windowState.isMiniWidth,
+                    horizontalPadding: NativeTrackRowMetrics.defaultHorizontalPadding
+                )
+            }
+        }
+        .onChange(of: defocusTrigger) { _, _ in
+            isSearchFieldFocused = false
+        }
+    }
+
+    @ViewBuilder
+    private func playlistPlayButton(title: String, height: CGFloat) -> some View {
+        Button {
+            audioEngine.isWaveMode = false
+            audioEngine.setQueue(displayedPlaylistTracks, startingAt: 0)
+        } label: {
+            Label(title, systemImage: "play.fill")
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(YMGlassPillButtonStyle(primary: true, height: height))
+        .disabled(displayedPlaylistTracks.isEmpty)
+    }
+
+    @ViewBuilder
+    private func playlistShuffleButton(title: String, height: CGFloat) -> some View {
+        Button {
+            audioEngine.playShuffled(displayedPlaylistTracks)
+        } label: {
+            Label(title, systemImage: "shuffle")
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(YMGlassPillButtonStyle(primary: false, height: height))
+        .disabled(displayedPlaylistTracks.isEmpty)
+    }
+
+    @ViewBuilder
+    private func playlistWaveButton(title: String, height: CGFloat) -> some View {
+        Button {
+            audioEngine.startWave(forPlaylist: playlist, tracks: playlistTracks)
+        } label: {
+            Label(title, systemImage: "waveform.path.ecg")
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(YMGlassPillButtonStyle(primary: false, height: height))
+        .disabled(playlistTracks.isEmpty)
+    }
+
+    @ViewBuilder
+    private func playlistEditButton(height: CGFloat) -> some View {
+        Button(action: onEdit) {
+            Image(systemName: "pencil")
+                .font(.system(size: 12.5, weight: .semibold))
+        }
+        .buttonStyle(YMGlassPillButtonStyle(primary: false, height: height))
+        .help("Изменить название, описание или приватность")
+    }
+
+    @ViewBuilder
+    private func playlistDeleteButton(height: CGFloat) -> some View {
+        Button(action: onDelete) {
+            Image(systemName: "trash")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(Color.red.opacity(0.85))
+        }
+        .buttonStyle(YMGlassPillButtonStyle(primary: false, height: height))
+        .help("Удалить плейлист")
     }
 }
 

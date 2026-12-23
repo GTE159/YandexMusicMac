@@ -429,14 +429,50 @@ public struct MyWaveView: View {
     }
 
     public var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: 22) {
-                // 1. Atmospheric Hero Stage (Header + Active Filter Chips + Glass Stage Card)
+        let currentTracks = displayedWaveTracks
+        let bottomInset = NativeTrackRowMetrics.bottomInset(
+            isAbovePlayerLyricsVisible: coordinator.isLyricsPresented && coordinator.lyricsPosition == .abovePlayer
+        )
+        let tablePadding: CGFloat = windowState.isMiniWidth ? 8 : 14
+
+        NativeTrackTableView(
+            tracks: currentTracks,
+            showAlbum: true,
+            isCompactWidth: windowState.isCompactWidth,
+            isMiniWidth: windowState.isMiniWidth,
+            themeKey: YMTheme.themeRevisionKey,
+            horizontalPadding: tablePadding,
+            topScrollerInset: 42,
+            bottomInset: bottomInset,
+            isLoadingMore: waveController.isLoadingMoreWave && !currentTracks.isEmpty,
+            onPlayTrack: { track in
+                if let idx = currentTracks.firstIndex(where: { $0.id == track.id }) {
+                    audioEngine.playTrack(at: idx)
+                }
+            },
+            onLoadMore: {
+                Task {
+                    await waveController.loadMoreTracks()
+                }
+            },
+            onScrollOffsetChange: { scrollY in
+                let threshold: CGFloat = 64
+                let hysteresis: CGFloat = 6
+                let next = isScrolled ? (scrollY > threshold - hysteresis) : (scrollY > threshold + hysteresis)
+                if next != isScrolled {
+                    isScrolled = next
+                }
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 0) {
+                // 1. Atmospheric Hero Stage (Header + Active Filter Chips + Stage Card)
                 heroStageSection
+                    .padding(.bottom, 22)
 
                 // Subscription notice (if authenticated without active Plus)
                 if let user = authService.currentUser, !user.hasActiveSubscription {
                     subscriptionNoticeBanner
+                        .padding(.bottom, 22)
                 }
 
                 // Tuning / Wave Feedback Toast
@@ -459,6 +495,7 @@ public struct MyWaveView: View {
                             .shadow(color: YMTheme.shadowColor, radius: 8, y: 2)
                     )
                     .padding(.horizontal, windowState.isMiniWidth ? 16 : 24)
+                    .padding(.bottom, 22)
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
@@ -483,32 +520,62 @@ public struct MyWaveView: View {
                             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.orange.opacity(0.3), lineWidth: 1))
                     )
                     .padding(.horizontal, windowState.isMiniWidth ? 16 : 24)
+                    .padding(.bottom, 22)
                 }
 
                 // 2. Saved Waves Snapshots (renders only when non-empty)
                 if !savedWavesStore.presets.isEmpty {
                     savedWavesSection
+                        .padding(.bottom, 22)
                 }
 
                 // 3. Unified Adaptive Block: "Поток и настроение"
                 unifiedWaveHubSection
+                    .padding(.bottom, 22)
 
                 // 4. Upcoming Queue: "Далее в волне"
-                upcomingQueueSection
-            }
-            .padding(.bottom, 80)
-            .background(alignment: .top) {
-                if #unavailable(macOS 15.0) {
-                    YMScrollTopSentinel(
-                        coordinateSpaceName: "mywave_scroll",
-                        threshold: 64,
-                        isScrolled: $isScrolled
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Далее в волне")
+                            .font(.system(size: 17, weight: .bold))
+                            .foregroundStyle(YMTheme.fg)
+
+                        Text("Треки, подобранные алгоритмом на основе ваших предпочтений")
+                            .font(.caption)
+                            .foregroundStyle(YMTheme.fg40)
+                    }
+
+                    Spacer()
+
+                    if waveController.isLoadingMoreWave {
+                        ProgressView()
+                            .scaleEffect(0.8)
+                    }
+                }
+                .padding(.horizontal, windowState.isMiniWidth ? 16 : 24)
+                .padding(.bottom, 12)
+
+                if currentTracks.isEmpty && waveController.isLoadingWave {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .scaleEffect(1.1)
+                        Text("Подбираем музыку для вашей волны...")
+                            .font(.caption)
+                            .foregroundStyle(YMTheme.fg40)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 160)
+                } else if !currentTracks.isEmpty {
+                    NativeTrackTableHeaderRow(
+                        showAlbum: true,
+                        isCompactWidth: windowState.isCompactWidth,
+                        isMiniWidth: windowState.isMiniWidth,
+                        horizontalPadding: tablePadding
                     )
                 }
             }
         }
-        .ymTrackScrollOffset(threshold: 64, isScrolled: $isScrolled)
-        .coordinateSpace(name: "mywave_scroll")
+        .ignoresSafeArea(.container, edges: .bottom)
+        .ymWaveAmbientCoverGlow(opacity: 0.28)
         .overlay(alignment: .top) {
             YMStickyTopBar(
                 title: "Моя волна",
@@ -593,7 +660,6 @@ public struct MyWaveView: View {
     @ViewBuilder
     private var heroStageSection: some View {
         let horizontalPad: CGFloat = windowState.isMiniWidth ? 16 : 24
-        let activeTrack = audioEngine.isWaveMode ? audioEngine.currentTrack : nil
 
         VStack(alignment: .leading, spacing: 14) {
             // Compact Status Header + Removable Active Filter Chips
@@ -612,21 +678,25 @@ public struct MyWaveView: View {
                 }
             }
 
-            // Central Glass Stage Card
-            Group {
-                if let track = activeTrack {
-                    ActiveGlassStageCard(track: track, aiInsight: aiInsightText(for: track), onToast: waveController.showToast)
-                } else {
-                    idleGlassStageCard
-                }
-            }
+            // Central Stage Card (isolated so track changes never re-evaluate the List body;
+            // uses a lightweight translucent gradient instead of live .ultraThinMaterial + shadow inside a List row)
+            MyWaveStageCardSlot(
+                aiInsight: { track in aiInsightText(for: track) },
+                onToast: waveController.showToast,
+                idleCard: { idleGlassStageCard }
+            )
             .background {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(.ultraThinMaterial)
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(YMTheme.surface.opacity(YMTheme.isLight ? 0.72 : 0.76))
-                }
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                YMTheme.surface.opacity(YMTheme.isLight ? 0.90 : 0.86),
+                                YMTheme.surface.opacity(YMTheme.isLight ? 0.82 : 0.78)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
             }
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay(
@@ -644,16 +714,14 @@ public struct MyWaveView: View {
                         lineWidth: 1
                     )
             )
-            .shadow(color: YMTheme.shadowColor, radius: 14, y: 5)
         }
         .padding(.horizontal, horizontalPad)
         .padding(.top, windowState.topChromeContentPadding)
         .padding(.bottom, 6)
-        .ymAmbientCoverGlow(coverUri: activeTrack?.effectiveCoverUri, opacity: 0.28)
     }
 
     private var canSaveCurrentWave: Bool {
-        audioEngine.isWaveMode && (audioEngine.currentTrack != nil || !displayedWaveTracks.isEmpty)
+        audioEngine.isWaveMode && (!displayedWaveTracks.isEmpty || audioEngine.currentTrack != nil)
     }
 
     private var hasActiveWaveFilters: Bool {
@@ -1268,59 +1336,6 @@ public struct MyWaveView: View {
         }
     }
 
-    // MARK: - 3. Upcoming Queue Section
-
-    @ViewBuilder
-    private var upcomingQueueSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Далее в волне")
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundStyle(YMTheme.fg)
-
-                    Text("Треки, подобранные алгоритмом на основе ваших предпочтений")
-                        .font(.caption)
-                        .foregroundStyle(YMTheme.fg40)
-                }
-
-                Spacer()
-
-                if waveController.isLoadingMoreWave {
-                    ProgressView()
-                        .scaleEffect(0.8)
-                }
-            }
-            .padding(.horizontal, windowState.isMiniWidth ? 16 : 24)
-
-            if displayedWaveTracks.isEmpty && waveController.isLoadingWave {
-                VStack(spacing: 12) {
-                    ProgressView()
-                        .scaleEffect(1.1)
-                    Text("Подбираем музыку для вашей волны...")
-                        .font(.caption)
-                        .foregroundStyle(YMTheme.fg40)
-                }
-                .frame(maxWidth: .infinity, minHeight: 160)
-            } else if !displayedWaveTracks.isEmpty {
-                TrackTableView(
-                    tracks: displayedWaveTracks,
-                    onPlayTrack: { track in
-                        if let idx = displayedWaveTracks.firstIndex(where: { $0.id == track.id }) {
-                            audioEngine.playTrack(at: idx)
-                        }
-                    },
-                    onLoadMore: {
-                        Task {
-                            await waveController.loadMoreTracks()
-                        }
-                    }
-                )
-                .padding(.horizontal, windowState.isMiniWidth ? 8 : 14)
-            }
-        }
-    }
-
     // MARK: - AI Context Insights
 
     private func aiInsightText(for track: YMTrack) -> String {
@@ -1730,7 +1745,7 @@ private struct AllCatalogWavesSheet: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView(.vertical) {
+                List {
                     LazyVGrid(
                         columns: [GridItem(.adaptive(minimum: 168, maximum: 220), spacing: 10)],
                         spacing: 10
@@ -1748,7 +1763,9 @@ private struct AllCatalogWavesSheet: View {
                         }
                     }
                     .padding(20)
+                    .ymCleanListRow()
                 }
+                .ymCleanListStyle()
             }
         }
         .frame(width: 560, height: 480)
@@ -1969,6 +1986,23 @@ private struct ActiveTrackControls: View {
         .onDisappear {
             flameResetTask?.cancel()
             flameResetTask = nil
+        }
+    }
+}
+
+// MARK: - Isolated Active Glass Stage Card (Zero Parent List Re-renders on Track Switch)
+
+private struct MyWaveStageCardSlot<IdleContent: View>: View {
+    let aiInsight: (YMTrack) -> String
+    let onToast: (String) -> Void
+    @ViewBuilder let idleCard: () -> IdleContent
+    @UIState private var audioEngine = AudioPlayerEngine.shared
+
+    var body: some View {
+        if audioEngine.isWaveMode, let track = audioEngine.currentTrack {
+            ActiveGlassStageCard(track: track, aiInsight: aiInsight(track), onToast: onToast)
+        } else {
+            idleCard()
         }
     }
 }

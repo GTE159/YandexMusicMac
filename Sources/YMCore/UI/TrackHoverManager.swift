@@ -32,12 +32,12 @@ public final class TrackHoverAnchorNSView: NSView {
 
     public override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
-        TrackHoverManager.shared.scheduleHoverResolve()
+        TrackHoverManager.shared.scheduleHoverResolve(force: true)
     }
 
     public override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
-        TrackHoverManager.shared.scheduleHoverResolve()
+        TrackHoverManager.shared.scheduleHoverResolve(force: true)
     }
 
     public override func viewDidMoveToWindow() {
@@ -45,6 +45,9 @@ public final class TrackHoverAnchorNSView: NSView {
         window?.acceptsMouseMovedEvents = true
         if let clipView = enclosingScrollView?.contentView {
             TrackHoverManager.shared.observeScrollClipView(clipView)
+        }
+        if window != nil {
+            TrackHoverManager.shared.scheduleHoverResolve(force: true)
         }
     }
 
@@ -81,6 +84,7 @@ public struct TrackHoverAnchor: NSViewRepresentable {
             nsView.trackId = trackId
             TrackHoverManager.shared.unregisterAnchor(nsView, for: oldTrackId)
             TrackHoverManager.shared.registerAnchor(nsView, for: trackId)
+            TrackHoverManager.shared.scheduleHoverResolve(force: true)
         }
         if let clipView = nsView.enclosingScrollView?.contentView {
             TrackHoverManager.shared.observeScrollClipView(clipView)
@@ -94,7 +98,7 @@ public struct TrackHoverAnchor: NSViewRepresentable {
 
 /// Centralized, lightweight hybrid manager for high-performance track list hover interactions.
 /// Guarantees:
-/// 1. True AppKit geometric hit testing via `TrackHoverAnchorNSView` tracking areas and `NSClipView.boundsDidChangeNotification`.
+/// 1. True AppKit geometric hit testing via `TrackHoverAnchorNSView` tracking areas and `NSClipView.boundsDidChangeNotification` (macOS 14 fallback).
 /// 2. O(1) row redraw isolation via per-row `TrackRowHoverState` instances that never detach from live rows during scrolling.
 /// 3. Zero scroll stutter: hover updates are suppressed during active scrolling via `onScrollPhaseChange` on macOS 15+ and watchdog on macOS 14.
 /// 4. Instant responsiveness: coalesced `scheduleHoverResolve()` runs on frame end without dropping cursor moves,
@@ -116,6 +120,7 @@ public final class TrackHoverManager {
     private var hoveredTrackId: String? = nil
     private var pointerCandidateTrackId: String? = nil
     private var isScrolling: Bool = false
+    private var isLiveScrolling: Bool = false
     private var isScrollPhaseActive: Bool = false
     private var hasNativeScrollPhaseMonitor: Bool = false
     private var nativeScrollSettleTask: Task<Void, Never>? = nil
@@ -124,6 +129,8 @@ public final class TrackHoverManager {
     private var hoveredAnchorKey: ObjectIdentifier? = nil
     private var isHoverResolveScheduled: Bool = false
     private var rowStates: [String: TrackRowHoverState] = [:]
+    private var rowStateTouchSeq: [String: UInt64] = [:]
+    private var currentTouchSeq: UInt64 = 0
     private var visibleRowCounts: [String: Int] = [:]
     private var anchors: [ObjectIdentifier: AnchorEntry] = [:]
 
@@ -174,17 +181,27 @@ public final class TrackHoverManager {
 
         anchors.removeAll()
         rowStates.removeAll()
+        rowStateTouchSeq.removeAll()
+        currentTouchSeq = 0
         visibleRowCounts.removeAll()
         hoveredTrackId = nil
         pointerCandidateTrackId = nil
         isScrolling = false
+        isLiveScrolling = false
         isScrollPhaseActive = false
         isHoverResolveScheduled = false
         lastScrollEventNanos = 0
     }
 
     public func setScrollPhaseActive(_ active: Bool) {
-        hasNativeScrollPhaseMonitor = true
+        if !hasNativeScrollPhaseMonitor {
+            hasNativeScrollPhaseMonitor = true
+            for observer in clipViewObservers.values {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            clipViewObservers.removeAll()
+            observedClipViews.removeAll()
+        }
         if active {
             nativeScrollSettleTask?.cancel()
             nativeScrollSettleTask = nil
@@ -209,13 +226,17 @@ public final class TrackHoverManager {
                 self.nativeScrollSettleTask = nil
                 self.isScrollPhaseActive = false
                 self.isScrolling = false
+                self.isLiveScrolling = false
                 self.forceNextResolve = true
                 self.resolveHoverUnderCursor()
             }
         }
     }
 
-    public func scheduleHoverResolve() {
+    public func scheduleHoverResolve(force: Bool = false) {
+        if force {
+            forceNextResolve = true
+        }
         guard !isScrollSuppressed, !isHoverResolveScheduled else { return }
         isHoverResolveScheduled = true
         DispatchQueue.main.async { [weak self] in
@@ -227,6 +248,7 @@ public final class TrackHoverManager {
     }
 
     public func observeScrollClipView(_ clipView: NSClipView) {
+        if hasNativeScrollPhaseMonitor { return }
         // Prune dead clip views
         var deadKeys: [ObjectIdentifier] = []
         for (key, weakRef) in observedClipViews {
@@ -246,7 +268,7 @@ public final class TrackHoverManager {
         guard observedClipViews[id] == nil else { return }
 
         clipView.postsBoundsChangedNotifications = true
-        observedClipViews[id] = WeakClipView(view: clipView)
+        observedClipViews[id] = WeakClipView(view: clipView, lastOrigin: clipView.bounds.origin)
 
         let clipId = id
         let obs = NotificationCenter.default.addObserver(
@@ -259,6 +281,10 @@ public final class TrackHoverManager {
                 if self.hasNativeScrollPhaseMonitor { return }
                 guard !self.anchors.isEmpty || !self.visibleRowCounts.isEmpty else { return }
                 guard let entry = self.observedClipViews[clipId], let cv = entry.view else { return }
+                if let win = cv.window {
+                    guard !cv.isHiddenOrHasHiddenAncestor else { return }
+                    if let keyWindow = NSApp?.keyWindow, win !== keyWindow { return }
+                }
                 let newOrigin = cv.bounds.origin
                 let lastOrigin = entry.lastOrigin
                 guard abs(newOrigin.y - lastOrigin.y) > 0.5 || abs(newOrigin.x - lastOrigin.x) > 0.5 else { return }
@@ -268,7 +294,7 @@ public final class TrackHoverManager {
                     return
                 }
 
-                self.notifyScrollActivity(debounceNanoseconds: 110_000_000)
+                self.notifyScrollActivity(debounceNanoseconds: 65_000_000)
             }
         }
         clipViewObservers[id] = obs
@@ -293,14 +319,21 @@ public final class TrackHoverManager {
 
     /// Lazily creates and returns the isolated `@Observable` hover state for a specific track row.
     public func state(for trackId: String) -> TrackRowHoverState {
+        currentTouchSeq &+= 1
+        rowStateTouchSeq[trackId] = currentTouchSeq
+
         if let existing = rowStates[trackId] {
             return existing
         }
 
         if rowStates.count > 200 {
+            let seq = currentTouchSeq
             for (key, _) in rowStates {
-                if visibleRowCounts[key] == nil && key != hoveredTrackId && key != pointerCandidateTrackId && !hasLiveAnchor(for: key) {
+                let lastTouch = rowStateTouchSeq[key] ?? 0
+                let isRecentlyTouched = (seq &- lastTouch) < 256
+                if !isRecentlyTouched && visibleRowCounts[key] == nil && key != hoveredTrackId && key != pointerCandidateTrackId && !hasLiveAnchor(for: key) {
                     rowStates.removeValue(forKey: key)
+                    rowStateTouchSeq.removeValue(forKey: key)
                 }
             }
         }
@@ -318,6 +351,7 @@ public final class TrackHoverManager {
         guard hoveredTrackId != trackId else { return }
         guard !hasLiveAnchor(for: trackId) else { return }
         rowStates.removeValue(forKey: trackId)
+        rowStateTouchSeq.removeValue(forKey: trackId)
     }
 
     /// Lightweight entry point for SwiftUI `.onHover` on track rows.
@@ -373,9 +407,22 @@ public final class TrackHoverManager {
     }
 
     func unregisterAnchor(_ view: NSView, for trackId: String) {
-        anchors.removeValue(forKey: ObjectIdentifier(view))
+        let objId = ObjectIdentifier(view)
+        let wasActiveAnchor = (hoveredAnchorKey == objId)
+        if wasActiveAnchor {
+            hoveredAnchorKey = nil
+            forceNextResolve = true
+        }
+        anchors.removeValue(forKey: objId)
 
-        if !hasLiveAnchor(for: trackId) && visibleRowCounts[trackId] == nil && hoveredTrackId != trackId {
+        let hasLive = hasLiveAnchor(for: trackId)
+        if (wasActiveAnchor || !hasLive) && hoveredTrackId == trackId {
+            rowStates[trackId]?.isHovered = false
+            hoveredTrackId = nil
+            forceNextResolve = true
+        }
+
+        if !hasLive && visibleRowCounts[trackId] == nil && hoveredTrackId != trackId {
             unregister(trackId: trackId)
         }
     }
@@ -397,8 +444,10 @@ public final class TrackHoverManager {
         scrollWatchdogTask?.cancel()
         scrollWatchdogTask = nil
         scrollEndDeadlineNanos = 0
+        isLiveScrolling = false
         guard isScrolling else { return }
         isScrolling = false
+        forceNextResolve = true
         resolveHoverUnderCursor()
     }
 
@@ -472,6 +521,7 @@ public final class TrackHoverManager {
         // O(1) fast-path: check if cursor is still inside the current hovered anchor
         if let activeKey = hoveredAnchorKey,
            let activeEntry = anchors[activeKey],
+           activeEntry.trackId == hoveredTrackId,
            let activeView = activeEntry.view {
             if activeView.window === window,
                !activeView.isHiddenOrHasHiddenAncestor,
@@ -527,13 +577,15 @@ public final class TrackHoverManager {
         }
     }
 
-    private func extendScrollDebounceIfScrolling(debounceNanoseconds: UInt64) {
+    private func shortenScrollDebounceIfScrolling(debounceNanoseconds: UInt64) {
         guard isScrolling else { return }
         let deadline = DispatchTime.now().uptimeNanoseconds &+ debounceNanoseconds
-        if deadline > scrollEndDeadlineNanos {
+        if deadline < scrollEndDeadlineNanos || scrollEndDeadlineNanos == 0 {
             scrollEndDeadlineNanos = deadline
+            scrollWatchdogTask?.cancel()
+            scrollWatchdogTask = nil
+            ensureScrollWatchdogRunning()
         }
-        ensureScrollWatchdogRunning()
     }
 
     private func ensureScrollWatchdogRunning() {
@@ -547,6 +599,7 @@ public final class TrackHoverManager {
                     self.scrollEndDeadlineNanos = 0
                     if self.isScrolling {
                         self.isScrolling = false
+                        self.forceNextResolve = true
                         self.resolveHoverUnderCursor()
                     }
                     return
@@ -555,6 +608,15 @@ public final class TrackHoverManager {
                 try? await Task.sleep(nanoseconds: remaining)
             }
         }
+    }
+
+    private func observedScrollViewWindow(for scrollViewId: ObjectIdentifier) -> NSWindow? {
+        for entry in observedClipViews.values {
+            if let sv = entry.view?.enclosingScrollView, ObjectIdentifier(sv) == scrollViewId {
+                return sv.window
+            }
+        }
+        return nil
     }
 
     private func pruneStaleAnchors() {
@@ -567,13 +629,21 @@ public final class TrackHoverManager {
             forName: NSScrollView.willStartLiveScrollNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] note in
+            let scrollViewId = note.object.map { ObjectIdentifier($0 as AnyObject) }
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if self.hasNativeScrollPhaseMonitor { return }
+                if let scrollViewId,
+                   let keyWindow = NSApp?.keyWindow,
+                   let win = self.observedScrollViewWindow(for: scrollViewId),
+                   win !== keyWindow {
+                    return
+                }
+                self.isLiveScrolling = true
                 self.lastScrollEventNanos = DispatchTime.now().uptimeNanoseconds
                 if !self.isScrollPhaseActive {
-                    self.notifyScrollActivity(debounceNanoseconds: 100_000_000)
+                    self.notifyScrollActivity(debounceNanoseconds: 75_000_000)
                 }
             }
         }
@@ -583,29 +653,45 @@ public final class TrackHoverManager {
             forName: NSScrollView.didLiveScrollNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] note in
+            let scrollViewId = note.object.map { ObjectIdentifier($0 as AnyObject) }
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if self.hasNativeScrollPhaseMonitor { return }
+                if let scrollViewId,
+                   let keyWindow = NSApp?.keyWindow,
+                   let win = self.observedScrollViewWindow(for: scrollViewId),
+                   win !== keyWindow {
+                    return
+                }
+                self.isLiveScrolling = true
                 self.lastScrollEventNanos = DispatchTime.now().uptimeNanoseconds
                 if !self.isScrollPhaseActive {
-                    self.notifyScrollActivity(debounceNanoseconds: 85_000_000)
+                    self.notifyScrollActivity(debounceNanoseconds: 65_000_000)
                 }
             }
         }
         notificationObservers.append(didLiveScrollObserver)
 
-        // Extend debounce on live scroll end so trackpad inertia never flickers hover
+        // Snap debounce down on live scroll end so hover restores crisply once inertia stops
         let didEndLiveObserver = NotificationCenter.default.addObserver(
             forName: NSScrollView.didEndLiveScrollNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] note in
+            let scrollViewId = note.object.map { ObjectIdentifier($0 as AnyObject) }
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if self.hasNativeScrollPhaseMonitor { return }
+                if let scrollViewId,
+                   let keyWindow = NSApp?.keyWindow,
+                   let win = self.observedScrollViewWindow(for: scrollViewId),
+                   win !== keyWindow {
+                    return
+                }
+                self.isLiveScrolling = false
                 if !self.isScrollPhaseActive {
-                    self.extendScrollDebounceIfScrolling(debounceNanoseconds: 55_000_000)
+                    self.shortenScrollDebounceIfScrolling(debounceNanoseconds: 35_000_000)
                 }
             }
         }
@@ -616,8 +702,15 @@ public final class TrackHoverManager {
             forName: NSWindow.didResignKeyNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] note in
+            let windowId = note.object.map { ObjectIdentifier($0 as AnyObject) }
             MainActor.assumeIsolated {
+                if let windowId,
+                   let activeKey = NSApp?.keyWindow,
+                   windowId != ObjectIdentifier(activeKey),
+                   NSApp?.mainWindow.map(ObjectIdentifier.init) != windowId {
+                    return
+                }
                 self?.pointerCandidateTrackId = nil
                 self?.clear(resetScreenPoint: true)
             }
@@ -628,8 +721,14 @@ public final class TrackHoverManager {
             forName: NSWindow.didBecomeKeyNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] note in
+            let windowId = note.object.map { ObjectIdentifier($0 as AnyObject) }
             MainActor.assumeIsolated {
+                if let windowId,
+                   let activeKey = NSApp?.keyWindow,
+                   windowId != ObjectIdentifier(activeKey) {
+                    return
+                }
                 NSApp.keyWindow?.acceptsMouseMovedEvents = true
                 self?.forceNextResolve = true
                 self?.scheduleHoverResolve()
@@ -661,8 +760,13 @@ public final class TrackHoverManager {
         }
         notificationObservers.append(menuEndObserver)
 
-        // 2. Local AppKit event monitor for scrollWheel, mouseMoved, and mouseExited
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .mouseMoved, .mouseExited]) { [weak self] event in
+        // 2. Local AppKit event monitor: skip `.scrollWheel` on macOS 15+ where `onScrollPhaseChange`
+        // handles scroll suppression without routing every trackpad tick synchronously through MainActor.
+        var eventMask: NSEvent.EventTypeMask = [.mouseMoved, .mouseExited]
+        if #unavailable(macOS 15.0) {
+            eventMask.insert(.scrollWheel)
+        }
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: eventMask) { [weak self] event in
             MainActor.assumeIsolated {
                 guard let self else { return }
 
@@ -673,9 +777,10 @@ public final class TrackHoverManager {
                             break
                         }
                         if self.isScrolling {
-                            // Pointer movement ends scroll suppression only if mouse moved significantly and at least 120ms passed
-                            if (abs(event.deltaX) > 2.0 || abs(event.deltaY) > 2.0) &&
-                               (DispatchTime.now().uptimeNanoseconds &- self.lastScrollEventNanos >= 120_000_000) {
+                            // Pointer movement ends scroll suppression promptly once live scrolling stops or 45ms elapsed
+                            if !self.isLiveScrolling &&
+                               (abs(event.deltaX) > 1.0 || abs(event.deltaY) > 1.0) &&
+                               (DispatchTime.now().uptimeNanoseconds &- self.lastScrollEventNanos >= 45_000_000) {
                                 self.notifyScrollEnded()
                             }
                         } else {
@@ -735,16 +840,16 @@ public final class TrackHoverManager {
                         || momentumPhase == .began || momentumPhase == .changed
 
                     if isGestureEnd {
-                        self.extendScrollDebounceIfScrolling(debounceNanoseconds: 90_000_000)
+                        self.shortenScrollDebounceIfScrolling(debounceNanoseconds: 35_000_000)
                     } else if isDiscreteWheel {
                         if hasSignificantDelta {
-                            self.notifyScrollActivity(debounceNanoseconds: 110_000_000)
+                            self.notifyScrollActivity(debounceNanoseconds: 65_000_000)
                         }
                     } else if isActiveGesture {
                         if hasSignificantDelta {
-                            self.notifyScrollActivity(debounceNanoseconds: 110_000_000)
+                            self.notifyScrollActivity(debounceNanoseconds: 65_000_000)
                         } else if hasAnyDelta {
-                            self.extendScrollDebounceIfScrolling(debounceNanoseconds: 110_000_000)
+                            self.notifyScrollActivity(debounceNanoseconds: 65_000_000)
                         }
                     }
 
@@ -761,12 +866,8 @@ public final class TrackHoverManager {
 public extension View {
     @ViewBuilder
     func ymTrackHoverScroll() -> some View {
-        if #available(macOS 15.0, *) {
-            self.onScrollPhaseChange { _, newPhase in
-                TrackHoverManager.shared.setScrollPhaseActive(newPhase != .idle)
-            }
-        } else {
-            self
-        }
+        // Hover suppression uses AppKit `NSScrollView` live-scroll and `NSClipView` bounds notifications
+        // to avoid macOS 15 `onScrollPhaseChange` overhead inside `SwiftUI.HostingScrollView`.
+        self
     }
 }

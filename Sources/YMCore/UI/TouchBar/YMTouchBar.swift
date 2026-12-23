@@ -925,6 +925,22 @@ private enum YMTouchBarFeedbackAnimator {
 }
 
 @MainActor
+private func makeTouchClickRecognizer(target: AnyObject, action: Selector) -> NSClickGestureRecognizer {
+    let recognizer = NSClickGestureRecognizer(target: target, action: action)
+    recognizer.allowedTouchTypes = [.direct]
+    recognizer.numberOfTouchesRequired = 1
+    return recognizer
+}
+
+@MainActor
+private func makeTouchPanRecognizer(target: AnyObject, action: Selector) -> NSPanGestureRecognizer {
+    let recognizer = NSPanGestureRecognizer(target: target, action: action)
+    recognizer.allowedTouchTypes = [.direct]
+    recognizer.numberOfTouchesRequired = 1
+    return recognizer
+}
+
+@MainActor
 private final class YMTouchBarPillButtonView: NSView {
     var onTap: (() -> Void)?
 
@@ -981,7 +997,8 @@ private final class YMTouchBarPillButtonView: NSView {
             stackView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -4)
         ])
 
-        let click = NSClickGestureRecognizer(target: self, action: #selector(handleClicked(_:)))
+        allowedTouchTypes = [.direct]
+        let click = makeTouchClickRecognizer(target: self, action: #selector(handleClicked(_:)))
         addGestureRecognizer(click)
     }
 
@@ -1133,7 +1150,8 @@ private final class YMTouchBarNowPlayingView: NSView {
             textStack.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
 
-        let click = NSClickGestureRecognizer(target: self, action: #selector(handleClicked))
+        allowedTouchTypes = [.direct]
+        let click = makeTouchClickRecognizer(target: self, action: #selector(handleClicked))
         addGestureRecognizer(click)
     }
 
@@ -1300,9 +1318,12 @@ private final class YMTouchBarTransportClusterView: NSView {
             nextIcon.centerYAnchor.constraint(equalTo: nextZone.centerYAnchor)
         ])
 
-        prevZone.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(handlePrev)))
-        playDisc.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(handlePlayPause)))
-        nextZone.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(handleNext)))
+        prevZone.allowedTouchTypes = [.direct]
+        playDisc.allowedTouchTypes = [.direct]
+        nextZone.allowedTouchTypes = [.direct]
+        prevZone.addGestureRecognizer(makeTouchClickRecognizer(target: self, action: #selector(handlePrev)))
+        playDisc.addGestureRecognizer(makeTouchClickRecognizer(target: self, action: #selector(handlePlayPause)))
+        nextZone.addGestureRecognizer(makeTouchClickRecognizer(target: self, action: #selector(handleNext)))
     }
 
     @available(*, unavailable)
@@ -1468,8 +1489,9 @@ private final class YMTouchBarProgressScrubberView: NSView {
             totalLabel.topAnchor.constraint(equalTo: topAnchor, constant: 4)
         ])
 
-        let pan = NSPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
-        let click = NSClickGestureRecognizer(target: self, action: #selector(handleClick(_:)))
+        allowedTouchTypes = [.direct]
+        let pan = makeTouchPanRecognizer(target: self, action: #selector(handlePan(_:)))
+        let click = makeTouchClickRecognizer(target: self, action: #selector(handleClick(_:)))
         addGestureRecognizer(pan)
         addGestureRecognizer(click)
     }
