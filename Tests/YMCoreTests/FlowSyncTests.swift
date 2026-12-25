@@ -402,6 +402,11 @@ struct FlowSyncTests {
 
     // MARK: - Live Loopback WebSocket Handshake Test
 
+    @Test("FlowSyncServer listener does not keep peer-to-peer Wi-Fi (AWDL) on, which Android clients cannot use")
+    func testListenerDoesNotIncludePeerToPeer() {
+        #expect(FlowSyncServer.makeListenerParameters().includePeerToPeer == false)
+    }
+
     @Test("FlowSyncServer WebSocket loopback handles pairing, HMAC auth, ping/pong, and 4001/4002 close codes")
     func testFlowSyncServerWebSocketLoopback() async throws {
         let keychain = makeIsolatedKeychain()
