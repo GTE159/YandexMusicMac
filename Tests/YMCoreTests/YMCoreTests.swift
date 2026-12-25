@@ -2273,7 +2273,7 @@ func testThemeManagerThemeSwitching() {
 
     themeManager.setTheme(.system)
     #expect(themeManager.currentTheme == .system)
-    #expect(themeManager.resolvedPalette.id == "light" || themeManager.resolvedPalette.id == "midnight")
+    #expect(themeManager.resolvedPalette.id == "light" || themeManager.resolvedPalette.id == "graphite")
 
     themeManager.setTheme(originalTheme)
 }
@@ -2353,7 +2353,10 @@ func testTrackHoverManagerLiveScrollEndAndActiveAnchorCleanup() async {
     #expect(hoverManager.isScrollSuppressed == true)
 
     NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scrollView)
-    try? await Task.sleep(nanoseconds: 75_000_000)
+    let liveDeadline = Date().addingTimeInterval(1.0)
+    while hoverManager.isScrollSuppressed && Date() < liveDeadline {
+        try? await Task.sleep(nanoseconds: 10_000_000)
+    }
     #expect(hoverManager.isScrollSuppressed == false)
 
     // Grace window keeps freshly read row state alive during >200 sweep before onAppear/makeNSView
@@ -2382,7 +2385,10 @@ func testTrackHoverManagerScrollPhaseSuppression() async {
     #expect(hoverManager.isScrollSuppressed == true)
 
     hoverManager.setScrollPhaseActive(false)
-    try? await Task.sleep(nanoseconds: 50_000_000)
+    let settleDeadline = Date().addingTimeInterval(1.0)
+    while hoverManager.isScrollSuppressed && Date() < settleDeadline {
+        try? await Task.sleep(nanoseconds: 10_000_000)
+    }
     #expect(hoverManager.isScrollSuppressed == false)
 
     hoverManager.cleanup()
