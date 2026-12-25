@@ -185,7 +185,7 @@ public actor FlowSyncServer: FlowSyncTransport {
         startHeartbeatLoop()
     }
 
-    private func makeListenerParameters() -> NWParameters {
+    static func makeListenerParameters() -> NWParameters {
         let wsOptions = NWProtocolWebSocket.Options()
         wsOptions.autoReplyPing = true
         wsOptions.maximumMessageSize = 2 * 1024 * 1024
@@ -198,14 +198,13 @@ public actor FlowSyncServer: FlowSyncTransport {
         tcpOptions.keepaliveCount = 3
 
         let parameters = NWParameters(tls: nil, tcp: tcpOptions)
-        parameters.includePeerToPeer = true
         parameters.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
         return parameters
     }
 
     private func startListener(on port: NWEndpoint.Port) async throws {
         let deviceId = await resolveDeviceId()
-        let parameters = makeListenerParameters()
+        let parameters = Self.makeListenerParameters()
 
         let newListener = try NWListener(using: parameters, on: port)
         if advertiseBonjour {
